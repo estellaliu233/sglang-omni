@@ -1,0 +1,206 @@
+package meeting
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/sgl-project/sglang-omni/Voxt/internal/store"
+)
+
+// ErrNoRecording means a finished meeting kept no recording to transcribe again.
+var ErrNoRecording = errors.New("meeting: no recording kept")
+
+// Reprocess reruns the final transcription pass for a stored meeting.
+func (m *Manager) Reprocess(ctx context.Context, id string) error {
+	mt, _, err := m.cfg.Store.Meeting(ctx, id)
+	if err != nil {
+		return err
+	}
+	switch mt.Status {
+	case store.MeetingInterrupted, store.MeetingFinishing, store.MeetingDone:
+	default:
+		return fmt.Errorf("meeting: cannot reprocess %s", mt.Status)
+	}
+	if mt.Status == store.MeetingDone && mt.Audio == "" {
+		return ErrNoRecording // its transcript stays as it is
+	}
+	mt.Status = store.MeetingFinishing
+	if err := m.cfg.Store.UpdateMeeting(ctx, mt); err != nil {
+		return err
+	}
+	if m.id == id {
+		m.mu.Lock()
+		m.snap.State = StateFinishing
+		m.snap.Stage = StageTranscribing
+		m.snap.Progress = 0
+		m.snap.Since = m.cfg.Now()
+		m.mu.Unlock()
+		m.notify(m.Current())
+	}
+	err = FinalizePass(ctx, m.cfg, mt, m.finalizeProgress(id))
+	if err != nil {
+		return err
+	}
+	if m.id == id {
+		m.mu.Lock()
+		m.state = StateDone
+		m.snap.State = StateDone
+		m.resetAfterDone()
+		m.mu.Unlock()
+		m.notify(m.Current())
+	}
+	m.compressLater(mt)
+	return nil
+}
+
+func (m *Manager) runFinalize(ctx context.Context, mt store.Meeting) {
+	// The final pass holds what it uses; the recording hold would keep MTD's predecessor alive.
+	m.mu.Lock()
+	if m.releaseModels != nil {
+		m.releaseModels()
+		m.releaseModels = nil
+	}
+	m.mu.Unlock()
+	auto := !m.cfg.Settings().NoAutoSummary
+	if auto && m.overlapFor(mt.ID) == nil { // else armed while it recorded
+		if o := m.startCorrectOverlap(mt.ID); o != nil {
+			m.mu.Lock()
+			if m.id == mt.ID || m.cfg.correctOverlap == nil {
+				m.cfg.correctOverlap = o
+			} else { // the next meeting records: its slot stays its own
+				if m.ended == nil {
+					m.ended = map[string]endedWork{}
+				}
+				e := m.ended[mt.ID]
+				e.o = o
+				m.ended[mt.ID] = e
+			}
+			m.mu.Unlock()
+		}
+	}
+	m.mu.Lock()
+	cfg := m.cfg
+	m.mu.Unlock()
+	cfg.livePieces, cfg.correctOverlap = m.piecesFor(mt.ID), m.overlapFor(mt.ID)
+	err := FinalizePass(ctx, cfg, mt, m.finalizeProgress(mt.ID))
+	if err != nil || !auto {
+		m.dropLivePieces(mt.ID) // otherwise its windows wait for the summary
+		m.dropCorrectOverlap(mt.ID)
+	}
+	m.mu.Lock()
+	if m.id != mt.ID {
+		m.mu.Unlock()
+		m.dropLivePieces(mt.ID) // no summary follows: nothing uses its work
+		m.dropCorrectOverlap(mt.ID)
+		if err == nil {
+			m.compressLater(mt) // done, though no longer the live meeting
+		}
+		return
+	}
+	if err != nil {
+		m.state = StateInterrupted
+		m.snap.State = StateInterrupted
+		s := m.snap
+		m.mu.Unlock()
+		m.notify(s)
+		return
+	}
+	meetingID := mt.ID
+	m.state = StateDone
+	m.snap.State = StateDone
+	m.resetAfterDone()
+	if auto {
+		// Set with Done, so the view that Done rebuilds already sees it.
+		if m.summarizing == nil {
+			m.summarizing = map[string]time.Time{}
+		}
+		m.summarizing[meetingID] = m.cfg.Now()
+	}
+	s := m.snap
+	m.mu.Unlock()
+	m.notify(s)
+	m.compressLater(mt) // once Done is shown; counted before the correction starts
+	if auto {
+		go m.correctAndSummarize(context.Background(), meetingID)
+	}
+}
+
+// dropCorrectOverlap cancels and clears the speculative correction, so a
+// later correction asks the language model afresh (its context, like the
+// dictionary, may have changed since).
+func (m *Manager) dropCorrectOverlap(id string) {
+	m.mu.Lock()
+	var o *correctionOverlap
+	if o = m.cfg.correctOverlap; o != nil && o.meeting == id {
+		m.cfg.correctOverlap = nil
+	} else if e, ok := m.ended[id]; ok {
+		o, e.o = e.o, nil
+		m.setEnded(id, e)
+	}
+	m.mu.Unlock()
+	if o != nil && o.cancel != nil {
+		o.cancel()
+	}
+}
+
+func (m *Manager) finalizeProgress(id string) func(float64) {
+	return func(p float64) {
+		m.mu.Lock()
+		if m.id != id {
+			m.mu.Unlock()
+			return
+		}
+		m.snap.Progress = p
+		s := m.snap
+		m.mu.Unlock()
+		m.notify(s)
+	}
+}
+
+// Summarizing reports whether the meeting that just ended is still having
+// its transcript corrected and its summary written; it turns false, whether
+// the summary came or failed, before Config.Updated runs. since: when it
+// began.
+func (m *Manager) Summarizing(id string) (since time.Time, ok bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	since, ok = m.summarizing[id]
+	return since, ok
+}
+
+// correctAndSummarize corrects the transcript, then summarizes it; a
+// correction that fails leaves the summary to the recognised text.
+func (m *Manager) correctAndSummarize(ctx context.Context, id string) {
+	began := time.Now()
+	if err := m.CorrectTranscript(ctx, id); err != nil {
+		m.warn("correct: " + err.Error())
+	}
+	corrected := time.Since(began)
+	live := m.overlapFor(id).takeSummary()
+	m.dropCorrectOverlap(id)
+	err := m.generateMeetingSummary(ctx, id, live)
+	if live != nil {
+		live.cancel()
+	}
+	if err != nil {
+		m.warn("summary: " + err.Error())
+	}
+	if m.cfg.Log != nil {
+		m.cfg.Log(fmt.Sprintf("meeting corrected in %v, summarised %v later", corrected.Round(time.Millisecond), (time.Since(began) - corrected).Round(time.Millisecond)))
+	}
+	m.dropLivePieces(id)
+	m.mu.Lock()
+	delete(m.summarizing, id) // before Updated, so its rebuild sees the end
+	m.mu.Unlock()
+	if m.cfg.Updated != nil {
+		m.cfg.Updated(id)
+	}
+}
+
+func (m *Manager) warn(msg string) {
+	if m.cfg.Warn != nil {
+		m.cfg.Warn(msg)
+	}
+}

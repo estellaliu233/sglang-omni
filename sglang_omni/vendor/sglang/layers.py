@@ -12,20 +12,20 @@ from __future__ import annotations
 from typing import Optional, Tuple, Union
 
 import torch
-
-# sglang 0.5.16 dropped the dp_attention.get_attention_tp_{rank,size} aliases.
-# Re-alias the parallel_state functions they forwarded to, so callers keep the
-# zero-arg spelling and the pre-0.5.16 semantics.
-from sglang.srt.distributed.parallel_state import (
-    get_attn_tensor_model_parallel_rank as get_attention_tp_rank,
-)
-from sglang.srt.distributed.parallel_state import (
-    get_attn_tensor_model_parallel_world_size as get_attention_tp_size,
-)
 from sglang.srt.layers.activation import SiluAndMul
-from sglang.srt.layers.communicator import LayerCommunicator, LayerScatterModes
+from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
+from sglang.srt.layers.layer_boundary import (
+    append_stages,
+    declare_attn,
+    declare_ffn,
+    is_dense_ffn_fully_dp,
+    layer_stack,
+)
+from sglang.srt.layers.layer_boundary.factories import StageDeclaration
+from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 from sglang.srt.layers.layernorm import RMSNorm
 from sglang.srt.layers.linear import (
+    LinearParallelGroup,
     MergedColumnParallelLinear,
     QKVParallelLinear,
     ReplicatedLinear,
@@ -52,7 +52,7 @@ from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 _orig_forward_cuda = RMSNorm.forward_cuda
 
 
-def _patched_forward_cuda(
+def _patched_forward_cuda(  # noqa: leading-underscore  # production name
     self,
     x: torch.Tensor,
     residual: Optional[torch.Tensor] = None,
@@ -102,6 +102,7 @@ __all__ = [
     "get_layer_id",
     "RMSNorm",
     "SiluAndMul",
+    "LinearParallelGroup",
     "MergedColumnParallelLinear",
     "QKVParallelLinear",
     "ReplicatedLinear",
@@ -113,10 +114,14 @@ __all__ = [
     "should_use_flashinfer_cutlass_moe_fp4_allgather",
     "get_moe_impl_class",
     "RoutingMethodType",
-    "get_attention_tp_rank",
-    "get_attention_tp_size",
     "QuantizationConfig",
-    "LayerCommunicator",
-    "LayerScatterModes",
+    "AuxHiddenStateList",
+    "StageDeclaration",
+    "append_stages",
+    "declare_attn",
+    "declare_ffn",
+    "is_dense_ffn_fully_dp",
+    "layer_stack",
+    "residual_batch",
     "FusedMoE",
 ]

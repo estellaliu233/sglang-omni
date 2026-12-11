@@ -17,8 +17,7 @@ Architecturally, MOSS-TTS-v1.5 is the `delay-pattern` counterpart to [MOSS-TTS-L
 
 ## Prerequisites
 
-Install `sglang-omni` by following [Installation](../get_started/installation.md), then
-download the model (public, no token required):
+Install `sglang-omni` using [Installation](../get_started/installation.md) for CUDA or [Installation — NPU](../other_platforms/installation_npu.md) for Ascend. Download the model (public, no token required):
 
 ```bash
 hf download OpenMOSS-Team/MOSS-TTS-v1.5
@@ -27,9 +26,30 @@ hf download OpenMOSS-Team/MOSS-TTS-v1.5
 The processor ships with the checkpoint, so no extra TTS package is needed. Decoding base64
 (data-URI) reference audio additionally requires `soundfile` (`uv pip install soundfile`).
 
+### Ascend NPU
+
+For BF16 inference on one Ascend 910 A3, select your allocated device and launch with the shared [MOSS configuration](../../examples/configs/moss_tts.yaml):
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0
+export SGLANG_OMNI_PLATFORM_SPEC=sglang_omni.platforms.npu.NPUOmniPlatform
+export PER_STREAM_QUEUE=1
+export TASK_QUEUE_ENABLE=1
+sgl-omni serve --model-path OpenMOSS-Team/MOSS-TTS-v1.5 --config examples/configs/moss_tts.yaml --port 8000
+```
+
+`PER_STREAM_QUEUE` is an [experimental torch_npu option](https://www.hiascend.com/document/detail/en/Pytorch/2610/devguide/fwfeatures/docs/en/framework_feature_guide_pytorch/stream_taskqueue_parallel_delivery.md).
+
+Incomplete NPU sampling graph capture stops startup. Check the preceding traceback; for out-of-memory or insufficient-headroom errors, free device memory or reduce `stages.tts_engine.engine.max_running_requests` and remove explicit decode graph batch-size overrides so Omni regenerates the buckets for the new request limit.
+
 ## Server Configuration
 
-The pipeline is `preprocessing → tts_engine → vocoder`.
+The pipeline is `preprocessing → tts_engine → vocoder`. By default the vocoder
+runs in its own process (GPU memory fractions 0.10 / 0.72 / 0.18 for the three
+stages): its Python decode loop no longer shares the interpreter with the AR
+scheduler, which on H200 lifts single-replica throughput by about 70% at every
+concurrency cap. `config_cls: MossTTSSingleProcessPipelineConfig` restores the
+single-process layout; the bounded 24 GB and 32 GB configurations keep it.
 
 ```bash
 sgl-omni serve \
@@ -38,9 +58,18 @@ sgl-omni serve \
   --port 8000
 ```
 
-The default model-specific layout keeps the FP32 reference encoder on CPU and
-loads the GPU vocoder in BF16. This removes one codec copy from GPU and halves
-the parameter memory of the remaining codec.
+The default model-specific layout places the repository-local encoder and
+vocoder components on the configured pipeline GPU. The encoder and decoder
+weights materialize in BF16 according to `compute_dtype`; the quantizers and
+explicit FP32 norms remain in FP32. Each stage constructs only the codec
+components it uses instead of loading a complete codec copy.
+
+The bounded 24 GB and 32 GB configurations explicitly move preprocessing to
+CPU. They retain BF16 compute unless `compute_dtype` is overridden.
+
+Speech input admission follows the text backbone's context metadata rather than
+the generic 4,096-character precheck. Requests that exceed the effective model
+context are rejected with an OpenAI-compatible HTTP 400 error.
 
 For the bounded 32 GB qualification layout, use:
 
@@ -73,7 +102,7 @@ requested `max_total_tokens: 8192`. Treat this as a concurrency-1,
 CUDA-Graph-cap-1 qualification point, not a broader 24 GB capacity claim.
 
 Both policies can be changed explicitly through the preprocessing/vocoder
-`runtime_overrides` entries when profiling another layout. Explicit `device`
+stages' `factory.*` entries when profiling another layout. Explicit `device`
 values take precedence over the GPU selected by stage placement.
 
 ## Synthesizing Speech
@@ -117,7 +146,7 @@ curl -X POST http://localhost:8000/v1/audio/speech \
 `ref_audio` and `ref_text` are accepted as shorthand for `references[0].audio_path` and
 `references[0].text`.
 
-#### Python
+**Python**
 
 ```python
 import requests
@@ -228,15 +257,10 @@ over the single-value aliases.
 
 ## Seed Reproducibility
 
-MOSS-TTS samples each row, position, and codebook with `multinomial_with_seed`, deriving a
-per-request seed from the public `seed` and combining it with a per-(step, channel) position. A
-sampled token therefore depends only on its own seed and position — never on its batch
-neighbours — so a fixed `seed` is reproducible at any concurrency, not just batch size 1.
+MOSS-TTS derives a per-request seed from the public `seed` and combines it with a per-(step, channel) position and original token ID to generate sampling noise. With identical logits and prepared inputs, the sampler reproduces its selection across batches independently of batch neighbours.
 Limitations:
 
-- Reproducibility holds for a **fixed server configuration and hardware**. Floating-point
-  non-determinism in the backbone (different batch shapes, GPU models, or kernels) can still
-  change the logits, and thus the sampled tokens, across deployments.
+- Reproducibility holds for a **fixed server configuration and hardware**. Floating-point differences in reference encoding and the backbone (different batch shapes, device models, or kernels) can change prepared codes or logits, and thus the sampled tokens. A fixed seed does not guarantee identical end-to-end audio across concurrency settings or deployments.
 - `seed` must be a non-negative integer; non-integer or negative values are rejected.
 - Requests **without** a `seed` draw a fresh random per-request seed, so they are not
   reproducible across runs (but are still independent of batch neighbours).
@@ -268,12 +292,15 @@ references, not CI thresholds.
 | EN | 1.68% | 1.32% (4 outliers) | 3.449 / 4.141 | 0.811 | 2.312 |
 | ZH | 1.36% | 1.27% (2 outliers) | 3.608 / 4.153 | 0.635 | 2.213 |
 
-A handful of utterances run away into a repetition loop (> 50% WER) and dominate the raw
+A handful of utterances in the H200 reference run away into a repetition loop (> 50% WER) and dominate the raw
 micro-average; excluding them, corpus WER is ~1.3% in both languages, and per-sample median WER
 is 0.00%.
 
+Ascend measurements and validation conditions are recorded in [PR #2278](https://github.com/sgl-project/sglang-omni/pull/2278).
+
 ## Known Limitations
 
+- **NPU throughput.** The earlier throughput regression remains tracked in [#3296](https://github.com/sgl-project/sglang-omni/issues/3296).
 - **Voice cloning depends on the reference.** Omit the reference for non-cloned speech; provide
   the transcript (`text` / `ref_text`) for the best speaker similarity when cloning.
 - **Concurrency vs. WER.** Quality is best around `--max-concurrency 8`; higher concurrency

@@ -5,7 +5,8 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any
+from collections.abc import Mapping
+from typing import Literal
 
 import torch
 
@@ -22,7 +23,9 @@ logger = logging.getLogger(__name__)
 _DEFAULT_AR_CONCURRENCY = int(os.environ.get("MINIMAX_MUSIC3_AR_CONCURRENCY", "16"))
 
 
-def create_preprocessing_executor(model_path: str, **_: Any) -> SimpleScheduler:
+def create_preprocessing_executor(
+    model_path: str,
+) -> SimpleScheduler[StagePayload, StagePayload]:
     del model_path
 
     def _preprocess(payload: StagePayload) -> StagePayload:
@@ -38,16 +41,15 @@ def create_preprocessing_executor(model_path: str, **_: Any) -> SimpleScheduler:
 def create_ar_executor(
     model_path: str,
     *,
-    gpu_id: int | None = 0,
+    gpu_id: int | None = None,
     device: str | None = None,
     max_concurrency: int = _DEFAULT_AR_CONCURRENCY,
-    server_args_overrides: dict[str, Any] | None = None,
-    **_: Any,
+    server_args_overrides: Mapping[str, object] | None = None,
+    enable_serial_offload: bool = False,
+    serial_offload_source: Literal["mmap", "ram"] = "mmap",
+    serial_offload_cache_dir: str | None = None,
+    enable_async_decode: bool = True,
 ):
-    if device is None:
-        if gpu_id is None or not torch.cuda.is_available():
-            raise RuntimeError("MiniMax Music 3 supports CUDA only right now")
-        device = f"cuda:{gpu_id}"
     torch.backends.cudnn.enabled = False
     torch.backends.cuda.enable_cudnn_sdp(False)
 
@@ -57,8 +59,14 @@ def create_ar_executor(
     requested = overrides.get("max_running_requests")
     if requested is not None:
         max_concurrency = int(requested)
+    else:
+        pass
     builder = MiniMaxMusic3EngineBuilder(
-        max_running_requests=max(int(max_concurrency), 1)
+        max_running_requests=max(int(max_concurrency), 1),
+        enable_serial_offload=enable_serial_offload,
+        serial_offload_source=serial_offload_source,
+        serial_offload_cache_dir=serial_offload_cache_dir,
+        enable_async_decode=enable_async_decode,
     )
     scheduler = builder.build(
         model_path,
@@ -68,7 +76,7 @@ def create_ar_executor(
         server_args_overrides=overrides or None,
     )
     logger.info(
-        f"MiniMax Music 3 AR executor ready (OmniScheduler) device={device} max_running_requests={builder.max_running_requests}"
+        f"MiniMax Music 3 AR executor ready (OmniScheduler) device={builder.device} max_running_requests={builder.max_running_requests} async_decode={scheduler.enable_async_decode}"
     )
     return scheduler
 
@@ -76,7 +84,7 @@ def create_ar_executor(
 def create_dit_dav_executor(
     model_path: str,
     *,
-    gpu_id: int | None = 1,
+    gpu_id: int | None = None,
     device: str | None = None,
     dtype: str = "float32",
     dit_steps: int = DEFAULT_DIT_STEPS,
@@ -86,17 +94,17 @@ def create_dit_dav_executor(
     compile_acoustic: bool = True,
     breakable_cuda_graph: bool = False,
     breakable_cuda_graph_min_free_gb: float | None = None,
+    fp32_flex_attention: bool | None = None,
     cache_dit_fn_compute_blocks: int = 2,
     cache_dit_bn_compute_blocks: int = 2,
     cache_dit_max_warmup_steps: int = 4,
     cache_dit_residual_diff_threshold: float = 0.08,
     cache_dit_max_continuous_cached_steps: int = 1,
-    **_: Any,
+    enable_serial_offload: bool = False,
 ) -> MiniMaxMusic3AcousticScheduler:
-    if device is None:
-        if gpu_id is None or not torch.cuda.is_available():
-            raise RuntimeError("MiniMax Music 3 acoustic inference requires CUDA")
-        device = f"cuda:{gpu_id}"
+    from sglang_omni.utils.device import resolve_concrete_device
+
+    device = str(resolve_concrete_device(device, gpu_id))
     decoder = MiniMaxMusic3AcousticDecoder(
         model_path,
         device=device,
@@ -108,11 +116,13 @@ def create_dit_dav_executor(
         compile_acoustic=compile_acoustic,
         breakable_cuda_graph=breakable_cuda_graph,
         breakable_cuda_graph_min_free_gb=breakable_cuda_graph_min_free_gb,
+        fp32_flex_attention=fp32_flex_attention,
         cache_dit_fn_compute_blocks=cache_dit_fn_compute_blocks,
         cache_dit_bn_compute_blocks=cache_dit_bn_compute_blocks,
         cache_dit_max_warmup_steps=cache_dit_max_warmup_steps,
         cache_dit_residual_diff_threshold=cache_dit_residual_diff_threshold,
         cache_dit_max_continuous_cached_steps=cache_dit_max_continuous_cached_steps,
+        serial_offload=enable_serial_offload,
     )
     logger.info(
         f"MiniMax Music 3 acoustic executor ready device={decoder.device} dtype={decoder.dtype} dit_steps={decoder.dit_steps} dit_cfg_scale={decoder.dit_cfg_scale:.3f} attention_backend={decoder.attention_backend} compile_acoustic={decoder.compile_acoustic} sample_rate={OUTPUT_SAMPLE_RATE}"

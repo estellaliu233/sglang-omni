@@ -1,7 +1,7 @@
 name: Cleanup PR CI Home On Close
 
 on:
-  pull_request:
+  pull_request_target:
     types: [closed]
 
 permissions:
@@ -13,14 +13,18 @@ jobs:
     runs-on: [self-hosted, h100]
     timeout-minutes: 5
     container:
-      image: hongccc/sglang-omni@sha256:374d0b1c30b2bff685b1716fc64a02ad3b3d0a90fe2ce73ce9861a6992c28101
+      image: zhaochenyang20/sglang-omni@sha256:d4ed7e54a7a2c8a0055c2febc473879b973a9073215032f3a95eaa687a3468ef
       options: --rm -e NVIDIA_VISIBLE_DEVICES -e OMNI_CI_CPUSET -v /dev/shm:/dev/shm -v /data/omni-ci:/data/omni-ci
     steps:
-      - name: Checkout code
+      # Self-hosted runner: run the default-branch script, never the PR's.
+      - name: Checkout default branch
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
 
       - name: Remove PR CI home
         shell: bash
-        run: |
-          bash .github/scripts/cleanup_ci_pr_home.sh \
-            "/data/omni-ci/pr-${{ github.event.pull_request.number }}"
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: bash .github/scripts/cleanup_ci_pr_home.sh "/data/omni-ci/pr-${PR_NUMBER}"

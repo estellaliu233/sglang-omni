@@ -19,6 +19,11 @@ class TtsCiModelPreset:
     startup_timeout: int = 180
     gate_thresholds: bool = True
     num_gpus_per_worker: int = 1
+    # note (luojiaxuan): a checkpoint that serves named voices takes the text
+    # alone, so the reference fields above go unused and the reference-based
+    # similarity stage has nothing to score.
+    voice: str | None = None
+    voice_clone: bool = True
 
 
 @dataclass(frozen=True)
@@ -37,9 +42,31 @@ class TtsCiThresholdPreset:
 
 
 @dataclass(frozen=True)
+class TtsCiLatencyPoint:
+    """One open-loop streaming operating point of the latency stage."""
+
+    request_rate: float
+    samples: int
+    # note (luojiaxuan): None until the point is calibrated, so the stage
+    # prints the value without judging it.
+    ttfp_median_max_s: float | None = None
+
+
+@dataclass(frozen=True)
+class TtsCiLatencyPreset:
+    """Streaming first-audio latency points measured against one worker."""
+
+    points: tuple[TtsCiLatencyPoint, ...]
+    calibrated: bool = False
+
+
+@dataclass(frozen=True)
 class TtsCiPreset:
     model: TtsCiModelPreset
     thresholds: TtsCiThresholdPreset
+    # note (luojiaxuan): only the arms whose first-audio latency is being
+    # worked on carry this; the stage skips the others.
+    latency: TtsCiLatencyPreset | None = None
 
 
 # Slack factors applied to P95 reference values to derive CI thresholds.
@@ -50,113 +77,227 @@ THRESHOLD_SLACK_LOWER = 1.25
 
 
 # Higgs thresholds.
-HIGGS_VC_WER_MAX_CORPUS = 0.0109
+HIGGS_VC_WER_MAX_CORPUS = 0.0101
 HIGGS_VC_WER_CORPUS_THRESHOLD = apply_wer_slack(HIGGS_VC_WER_MAX_CORPUS)
-HIGGS_VC_STREAM_WER_MAX_CORPUS = 0.0106
+HIGGS_VC_STREAM_WER_MAX_CORPUS = 0.0103
 HIGGS_VC_STREAM_WER_CORPUS_THRESHOLD = apply_wer_slack(HIGGS_VC_STREAM_WER_MAX_CORPUS)
-HIGGS_VC_SIMILARITY_MEAN_MIN = 66.06310302734374
-HIGGS_VC_UTMOS_MEAN_REFERENCE = 4.163
+HIGGS_VC_SIMILARITY_MEAN_MIN = 66.162505569458
+HIGGS_VC_UTMOS_MEAN_REFERENCE = 4.1659
 HIGGS_VC_UTMOS_MEAN_MIN = apply_mos_slack(HIGGS_VC_UTMOS_MEAN_REFERENCE)
 
-_HIGGS_VC_NON_STREAM_P95 = {
+HIGGS_VC_NON_STREAM_P95 = {
     16: {
-        "throughput_qps": 15.846,
-        "output_tok_per_req_s": 131.1,
-        "latency_mean_s": 1.005,
-        "rtf_mean": 0.2451,
+        "throughput_qps": 25.272,
+        "output_tok_per_req_s": 190.2,
+        "latency_mean_s": 0.629,
+        "rtf_mean": 0.1503,
     }
 }
 
-_HIGGS_VC_STREAM_P95 = {
+HIGGS_VC_STREAM_P95 = {
     16: {
-        "throughput_qps": 17.467,
-        "latency_mean_s": 0.854,
-        "rtf_mean": 0.2049,
+        "throughput_qps": 24.54,
+        "latency_mean_s": 0.647,
+        "rtf_mean": 0.1527,
     }
 }
 
 HIGGS_VC_NON_STREAM_THRESHOLDS = apply_slack(
-    _HIGGS_VC_NON_STREAM_P95, THRESHOLD_SLACK_HIGHER, THRESHOLD_SLACK_LOWER
+    HIGGS_VC_NON_STREAM_P95, THRESHOLD_SLACK_HIGHER, THRESHOLD_SLACK_LOWER
 )
 HIGGS_VC_STREAM_THRESHOLDS = apply_slack(
-    _HIGGS_VC_STREAM_P95, THRESHOLD_SLACK_HIGHER, THRESHOLD_SLACK_LOWER
+    HIGGS_VC_STREAM_P95, THRESHOLD_SLACK_HIGHER, THRESHOLD_SLACK_LOWER
 )
 
 
 # MOSS Local thresholds.
-MOSS_VC_WER_MAX_CORPUS = 0.0222
+MOSS_VC_WER_MAX_CORPUS = 0.0246
 MOSS_VC_WER_CORPUS_THRESHOLD = apply_wer_slack(MOSS_VC_WER_MAX_CORPUS)
-MOSS_VC_STREAM_WER_MAX_CORPUS = 0.0229
+MOSS_VC_STREAM_WER_MAX_CORPUS = 0.0231
 MOSS_VC_STREAM_WER_CORPUS_THRESHOLD = apply_wer_slack(MOSS_VC_STREAM_WER_MAX_CORPUS)
-MOSS_VC_SIMILARITY_MEAN_MIN = 62.690567626953126
-MOSS_VC_UTMOS_MEAN_REFERENCE = 3.9545
+MOSS_VC_SIMILARITY_MEAN_MIN = 62.87856056213379
+MOSS_VC_UTMOS_MEAN_REFERENCE = 3.9475
 MOSS_VC_UTMOS_MEAN_MIN = apply_mos_slack(MOSS_VC_UTMOS_MEAN_REFERENCE)
 
-_MOSS_VC_NON_STREAM_P95 = {
+MOSS_VC_NON_STREAM_P95 = {
     16: {
-        "throughput_qps": 14.166,
-        "output_tok_per_req_s": 69.2,
-        "latency_mean_s": 1.123,
-        "rtf_mean": 0.2615,
+        "throughput_qps": 26.594,
+        "output_tok_per_req_s": 113.2,
+        "latency_mean_s": 0.598,
+        "rtf_mean": 0.138,
     }
 }
 
-_MOSS_VC_STREAM_P95 = {
+MOSS_VC_STREAM_P95 = {
     16: {
-        "throughput_qps": 7.209,
-        "latency_mean_s": 2.199,
-        "rtf_mean": 0.5223,
+        "throughput_qps": 25.038,
+        "latency_mean_s": 0.636,
+        "rtf_mean": 0.1458,
     }
 }
 
 MOSS_VC_NON_STREAM_THRESHOLDS = apply_slack(
-    _MOSS_VC_NON_STREAM_P95, THRESHOLD_SLACK_HIGHER, THRESHOLD_SLACK_LOWER
+    MOSS_VC_NON_STREAM_P95, THRESHOLD_SLACK_HIGHER, THRESHOLD_SLACK_LOWER
 )
 MOSS_VC_STREAM_THRESHOLDS = apply_slack(
-    _MOSS_VC_STREAM_P95, THRESHOLD_SLACK_HIGHER, THRESHOLD_SLACK_LOWER
+    MOSS_VC_STREAM_P95, THRESHOLD_SLACK_HIGHER, THRESHOLD_SLACK_LOWER
 )
 
 # Qwen3-TTS 1.7B. This is the variant the community deploys, and it is gated as
 # a single instance: on one H100 the tuned single instance beats the same-card
 # MPS-DP2 pool on peak throughput and holds a several-fold better first-audio
 # latency, so colocation is no longer the recommended topology for it.
-#
-# Note: (Jiaxin Deng) calibrated on the CI host, lane 0,1 pinned cpuset
-# (2-15,66-79), worst-of-5 clean rounds with destructive rejection
-# (run .tune-runs/20260813T021112Z_tts_qwen3tts_r5). Raw pre-slack references
-# only; the CI slack calculation is unchanged.
-QWEN3_TTS_VC_WER_MAX_CORPUS = 0.011
+QWEN3_TTS_VC_WER_MAX_CORPUS = 0.0103
 QWEN3_TTS_VC_WER_CORPUS_THRESHOLD = apply_wer_slack(QWEN3_TTS_VC_WER_MAX_CORPUS)
-QWEN3_TTS_VC_STREAM_WER_MAX_CORPUS = 0.0116
+QWEN3_TTS_VC_STREAM_WER_MAX_CORPUS = 0.0106
 QWEN3_TTS_VC_STREAM_WER_CORPUS_THRESHOLD = apply_wer_slack(
     QWEN3_TTS_VC_STREAM_WER_MAX_CORPUS
 )
-QWEN3_TTS_VC_SIMILARITY_MEAN_MIN = 69.4295639038086
-QWEN3_TTS_VC_UTMOS_MEAN_REFERENCE = 4.195
+QWEN3_TTS_VC_SIMILARITY_MEAN_MIN = 70.04125242233276
+QWEN3_TTS_VC_UTMOS_MEAN_REFERENCE = 4.2038
 QWEN3_TTS_VC_UTMOS_MEAN_MIN = apply_mos_slack(QWEN3_TTS_VC_UTMOS_MEAN_REFERENCE)
 
-_QWEN3_TTS_VC_NON_STREAM_P95 = {
+QWEN3_TTS_VC_NON_STREAM_P95 = {
     16: {
-        "throughput_qps": 17.66,
-        "output_tok_per_req_s": 71.1,
-        "latency_mean_s": 0.901,
-        "rtf_mean": 0.2236,
+        "throughput_qps": 49.923,
+        "output_tok_per_req_s": 177.8,
+        "latency_mean_s": 0.318,
+        "rtf_mean": 0.0769,
     }
 }
 
-_QWEN3_TTS_VC_STREAM_P95 = {
+QWEN3_TTS_VC_STREAM_P95 = {
     16: {
-        "throughput_qps": 15.324,
-        "latency_mean_s": 1.039,
-        "rtf_mean": 0.257,
+        "throughput_qps": 48.023,
+        "latency_mean_s": 0.331,
+        "rtf_mean": 0.0803,
     }
 }
+
+QWEN3_TTS_CUSTOM_VOICE_NON_STREAM_REFERENCE = {
+    16: {
+        "throughput_qps": 48.117,
+        "latency_mean_s": 0.33,
+        "rtf_mean": 0.07,
+    }
+}
+QWEN3_TTS_CUSTOM_VOICE_STREAM_REFERENCE = {
+    16: {
+        "throughput_qps": 45.114,
+        "latency_mean_s": 0.352,
+        "rtf_mean": 0.0741,
+    }
+}
+QWEN3_TTS_CUSTOM_VOICE_NON_STREAM_THRESHOLDS = apply_slack(
+    QWEN3_TTS_CUSTOM_VOICE_NON_STREAM_REFERENCE,
+    THRESHOLD_SLACK_HIGHER,
+    THRESHOLD_SLACK_LOWER,
+)
+QWEN3_TTS_CUSTOM_VOICE_STREAM_THRESHOLDS = apply_slack(
+    QWEN3_TTS_CUSTOM_VOICE_STREAM_REFERENCE,
+    THRESHOLD_SLACK_HIGHER,
+    THRESHOLD_SLACK_LOWER,
+)
+QWEN3_TTS_CUSTOM_VOICE_WER_CORPUS_THRESHOLD = apply_wer_slack(0.01608)
+QWEN3_TTS_CUSTOM_VOICE_STREAM_WER_CORPUS_THRESHOLD = apply_wer_slack(0.02085)
+QWEN3_TTS_CUSTOM_VOICE_UTMOS_MEAN_MIN = apply_mos_slack(4.1723)
 
 QWEN3_TTS_VC_NON_STREAM_THRESHOLDS = apply_slack(
-    _QWEN3_TTS_VC_NON_STREAM_P95, THRESHOLD_SLACK_HIGHER, THRESHOLD_SLACK_LOWER
+    QWEN3_TTS_VC_NON_STREAM_P95, THRESHOLD_SLACK_HIGHER, THRESHOLD_SLACK_LOWER
 )
 QWEN3_TTS_VC_STREAM_THRESHOLDS = apply_slack(
-    _QWEN3_TTS_VC_STREAM_P95, THRESHOLD_SLACK_HIGHER, THRESHOLD_SLACK_LOWER
+    QWEN3_TTS_VC_STREAM_P95, THRESHOLD_SLACK_HIGHER, THRESHOLD_SLACK_LOWER
+)
+
+# Fun-CosyVoice3 0.5B.
+COSYVOICE3_VC_WER_MAX_CORPUS = 0.012
+COSYVOICE3_VC_WER_CORPUS_THRESHOLD = apply_wer_slack(COSYVOICE3_VC_WER_MAX_CORPUS)
+COSYVOICE3_VC_STREAM_WER_MAX_CORPUS = 0.0127
+COSYVOICE3_VC_STREAM_WER_CORPUS_THRESHOLD = apply_wer_slack(
+    COSYVOICE3_VC_STREAM_WER_MAX_CORPUS
+)
+COSYVOICE3_VC_SIMILARITY_MEAN_MIN = 68.47183448791503
+COSYVOICE3_VC_UTMOS_MEAN_REFERENCE = 3.9949
+COSYVOICE3_VC_UTMOS_MEAN_MIN = apply_mos_slack(COSYVOICE3_VC_UTMOS_MEAN_REFERENCE)
+
+COSYVOICE3_VC_NON_STREAM_P95 = {
+    16: {
+        "throughput_qps": 33.954,
+        "output_tok_per_req_s": 412.1,
+        "latency_mean_s": 0.469,
+        "rtf_mean": 0.1057,
+    }
+}
+
+COSYVOICE3_VC_STREAM_P95 = {
+    16: {
+        "throughput_qps": 37.196,
+        "latency_mean_s": 0.428,
+        "rtf_mean": 0.0959,
+    }
+}
+
+COSYVOICE3_VC_NON_STREAM_THRESHOLDS = apply_slack(
+    COSYVOICE3_VC_NON_STREAM_P95, THRESHOLD_SLACK_HIGHER, THRESHOLD_SLACK_LOWER
+)
+COSYVOICE3_VC_STREAM_THRESHOLDS = apply_slack(
+    COSYVOICE3_VC_STREAM_P95, THRESHOLD_SLACK_HIGHER, THRESHOLD_SLACK_LOWER
+)
+
+
+# note (luojiaxuan): 1 rps is the idle first-chunk path, 20 rps the loaded one.
+# Each arm has its own references because a cloned voice encodes the reference
+# audio before the first chunk and a named voice does not. First playable is
+# timed from each request's planned arrival. These are raw worst-of-five
+# references; the gates below apply the slack once. Only medians are gated.
+# The references come from an idle calibration lane, and an idle-lane p95
+# reference has failed on the busy CI host before, so the 20 rps p95 of both
+# arms is printed until it is calibrated under CI co-load. The c50 continuity
+# rate is printed too: with three to seven streams per 1088 over a 50 ms
+# underrun, a ratio slack on a near-100% rate is either far too loose or flaky.
+QWEN3_TTS_LATENCY_VC_R1_TTFP_MEDIAN_REF_S = 0.0249
+QWEN3_TTS_LATENCY_VC_R20_TTFP_MEDIAN_REF_S = 0.026
+QWEN3_TTS_LATENCY_CUSTOM_VOICE_R1_TTFP_MEDIAN_REF_S = 0.0165
+QWEN3_TTS_LATENCY_CUSTOM_VOICE_R20_TTFP_MEDIAN_REF_S = 0.0161
+
+
+def latency_gate(reference_s: float) -> float:
+    return round(reference_s * THRESHOLD_SLACK_LOWER, 4)
+
+
+QWEN3_TTS_VC_LATENCY_GATES = TtsCiLatencyPreset(
+    points=(
+        TtsCiLatencyPoint(
+            request_rate=1.0,
+            samples=60,
+            ttfp_median_max_s=latency_gate(QWEN3_TTS_LATENCY_VC_R1_TTFP_MEDIAN_REF_S),
+        ),
+        TtsCiLatencyPoint(
+            request_rate=20.0,
+            samples=1088,
+            ttfp_median_max_s=latency_gate(QWEN3_TTS_LATENCY_VC_R20_TTFP_MEDIAN_REF_S),
+        ),
+    ),
+    calibrated=True,
+)
+QWEN3_TTS_CUSTOM_VOICE_LATENCY_GATES = TtsCiLatencyPreset(
+    points=(
+        TtsCiLatencyPoint(
+            request_rate=1.0,
+            samples=60,
+            ttfp_median_max_s=latency_gate(
+                QWEN3_TTS_LATENCY_CUSTOM_VOICE_R1_TTFP_MEDIAN_REF_S
+            ),
+        ),
+        TtsCiLatencyPoint(
+            request_rate=20.0,
+            samples=1088,
+            ttfp_median_max_s=latency_gate(
+                QWEN3_TTS_LATENCY_CUSTOM_VOICE_R20_TTFP_MEDIAN_REF_S
+            ),
+        ),
+    ),
+    calibrated=True,
 )
 
 
@@ -182,16 +323,9 @@ TTS_CI_PRESETS: dict[str, TtsCiPreset] = {
         model=TtsCiModelPreset(
             model_path="Qwen/Qwen3-TTS-12Hz-1.7B-Base",
             ref_format="references",
-            # Note: (Jiaxin Deng) the shipped defaults cap the AR engine at 16
-            # running requests and colocate every stage in one process; both are
-            # what kept this variant behind, so CI measures the tuned point.
-            worker_extra_args=(
-                "--max-running-requests 64 "
-                "--cuda-graph-max-bs 64 "
-                "--talker-torch-compile-max-bs 64 "
-                "--isolate-stage vocoder"
-            ),
-            startup_timeout=300,
+            # note (luojiaxuan): a cold Inductor cache compiles the vocoder steady
+            # shapes at startup, which takes two workers past five minutes.
+            startup_timeout=900,
             gate_thresholds=True,
         ),
         thresholds=TtsCiThresholdPreset(
@@ -202,6 +336,39 @@ TTS_CI_PRESETS: dict[str, TtsCiPreset] = {
             similarity_mean_min=QWEN3_TTS_VC_SIMILARITY_MEAN_MIN,
             utmos_mean_min=QWEN3_TTS_VC_UTMOS_MEAN_MIN,
         ),
+        latency=QWEN3_TTS_VC_LATENCY_GATES,
+    ),
+    "qwen3-tts-custom-voice": TtsCiPreset(
+        model=TtsCiModelPreset(
+            model_path="Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice",
+            voice="Ryan",
+            voice_clone=False,
+            # note (luojiaxuan): same tuned point as the Base arm, so the two
+            # differ only in the checkpoint and the request shape.
+            worker_extra_args=(
+                "--tts_engine.engine.max_running_requests 64 "
+                "--tts_engine.engine.cuda_graph_max_bs 64 "
+                "--tts_engine.engine.torch_compile_max_bs 64"
+            ),
+            # note (luojiaxuan): a cold Inductor cache compiles the vocoder steady
+            # shapes at startup, which takes two workers past five minutes.
+            startup_timeout=900,
+            gate_thresholds=False,
+        ),
+        # note (luojiaxuan): printed next to the stage results; this arm gates
+        # nothing until it is calibrated on the CI host, which a contract test
+        # enforces. The similarity stage skips named voices, so that field is
+        # never read here.
+        thresholds=TtsCiThresholdPreset(
+            non_stream_speed=QWEN3_TTS_CUSTOM_VOICE_NON_STREAM_THRESHOLDS,
+            stream_speed=QWEN3_TTS_CUSTOM_VOICE_STREAM_THRESHOLDS,
+            wer_corpus=QWEN3_TTS_CUSTOM_VOICE_WER_CORPUS_THRESHOLD,
+            stream_wer_corpus=QWEN3_TTS_CUSTOM_VOICE_STREAM_WER_CORPUS_THRESHOLD,
+            similarity_mean_min=0.0,
+            utmos_mean_min=QWEN3_TTS_CUSTOM_VOICE_UTMOS_MEAN_MIN,
+            calibrated=False,
+        ),
+        latency=QWEN3_TTS_CUSTOM_VOICE_LATENCY_GATES,
     ),
     "moss": TtsCiPreset(
         model=TtsCiModelPreset(
@@ -217,6 +384,24 @@ TTS_CI_PRESETS: dict[str, TtsCiPreset] = {
             stream_wer_corpus=MOSS_VC_STREAM_WER_CORPUS_THRESHOLD,
             similarity_mean_min=MOSS_VC_SIMILARITY_MEAN_MIN,
             utmos_mean_min=MOSS_VC_UTMOS_MEAN_MIN,
+        ),
+    ),
+    "cosyvoice3": TtsCiPreset(
+        model=TtsCiModelPreset(
+            model_path="FunAudioLLM/Fun-CosyVoice3-0.5B-2512",
+            # note(ratish): a cold Inductor cache compiles the DiT at startup;
+            # two workers take about 3 minutes to start.
+            startup_timeout=300,
+            gate_thresholds=True,
+        ),
+        thresholds=TtsCiThresholdPreset(
+            non_stream_speed=COSYVOICE3_VC_NON_STREAM_THRESHOLDS,
+            stream_speed=COSYVOICE3_VC_STREAM_THRESHOLDS,
+            wer_corpus=COSYVOICE3_VC_WER_CORPUS_THRESHOLD,
+            stream_wer_corpus=COSYVOICE3_VC_STREAM_WER_CORPUS_THRESHOLD,
+            similarity_mean_min=COSYVOICE3_VC_SIMILARITY_MEAN_MIN,
+            utmos_mean_min=COSYVOICE3_VC_UTMOS_MEAN_MIN,
+            calibrated=True,
         ),
     ),
 }

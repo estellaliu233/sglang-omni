@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install sglang-omni for Intel XPU: swap in pyproject_xpu.toml and install
 # against the PyTorch XPU wheel index (the CUDA pyproject would clobber a working
-# torch+xpu stack). See docs/get_started/installation_xpu.md.
+# torch+xpu stack). See docs/other_platforms/installation_xpu.md.
 #
 # Usage:
 #   scripts/xpu/install_xpu.sh                    # lean core, editable
@@ -35,7 +35,8 @@ PYPROJECT="${REPO_ROOT}/pyproject.toml"
 PYPROJECT_XPU="${REPO_ROOT}/pyproject_xpu.toml"
 BACKUP="${REPO_ROOT}/.pyproject.cuda.bak"
 
-SGLANG_VERIFIED_VERSION="v0.5.16"
+SGLANG_VERIFIED_VERSION="v1.0.0"
+WHISPER_VERSION="20250625"
 
 [[ -f "${PYPROJECT_XPU}" ]] || { echo "ERROR: ${PYPROJECT_XPU} not found" >&2; exit 1; }
 
@@ -62,7 +63,7 @@ except Exception as e:
     print(f"  torch:       not importable ({e})")
 PY
 
-# --no-build-isolation is REQUIRED (see docs/get_started/installation_xpu.md):
+# --no-build-isolation is REQUIRED (see docs/other_platforms/installation_xpu.md):
 # with build isolation, pip spins up an isolated build env whose fallback
 # setuptools emits a legacy in-tree egg-info instead of a PEP 660 editable .pth
 # — the package then isn't importable outside the repo and no sgl-omni console
@@ -94,6 +95,7 @@ if not hasattr(setuptools.build_meta, "build_editable"):
 PY
 NOISO="--no-build-isolation"
 INSTALL_CMD="${PYBIN} -m pip install ${EDITABLE} ${TARGET} ${NOISO} --extra-index-url ${XPU_INDEX}"
+WHISPER_CMD="${PYBIN} -m pip install --no-deps openai-whisper==${WHISPER_VERSION}"
 
 # Serialize the whole backup/swap/restore section. Without this the leftover-backup
 # check below is a TOCTOU guard: two runs both pass it, then the second overwrites the
@@ -135,6 +137,7 @@ if [[ "${CHECK_ONLY}" -eq 1 ]]; then
   echo "  cp pyproject.toml .pyproject.cuda.bak"
   echo "  cp pyproject_xpu.toml pyproject.toml"
   echo "  ${INSTALL_CMD}"
+  echo "  ${WHISPER_CMD}"
   echo "  # then restore pyproject.toml from backup"
   exit 0
 fi
@@ -158,6 +161,9 @@ echo "swapped in pyproject_xpu.toml"
 
 echo ">>> ${INSTALL_CMD}"
 ${INSTALL_CMD}
+# note (Matrix Yao): --no-deps keeps openai-whisper from replacing triton-xpu.
+echo ">>> ${WHISPER_CMD}"
+${WHISPER_CMD}
 
 # Restore immediately (don't wait for EXIT) so verification below runs against a
 # clean tree and a setuptools editable .pth (not the swapped file).
@@ -187,16 +193,22 @@ else
 fi
 
 # SGLang is never installed by this script (it cannot be pinned for XPU), so
-# report whether it is importable at all.
-if "${PYBIN}" -c "import sglang" >/dev/null 2>&1; then
-  echo "  [ok] sglang is importable"
+# report which version is importable, if any.
+SGLANG_INSTALLED_VERSION="$("${PYBIN}" -c "import sglang; print(sglang.__version__)" 2>/dev/null || true)"
+if [[ "v${SGLANG_INSTALLED_VERSION}" == "${SGLANG_VERIFIED_VERSION}" ]]; then
+  echo "  [ok] sglang ${SGLANG_INSTALLED_VERSION} is importable"
 else
-  echo "  [warn] sglang is NOT installed — it is intentionally not a dependency here."
+  if [[ -n "${SGLANG_INSTALLED_VERSION}" ]]; then
+    echo "  [warn] sglang ${SGLANG_INSTALLED_VERSION} is installed; this sglang-omni needs ${SGLANG_VERIFIED_VERSION}."
+  else
+    echo "  [warn] sglang is NOT installed — it is intentionally not a dependency here."
+  fi
   echo "         Build the XPU SGLang from source (${SGLANG_VERIFIED_VERSION}):"
   echo "           git clone https://github.com/sgl-project/sglang && cd sglang"
   echo "           git checkout ${SGLANG_VERIFIED_VERSION}"
   echo "           cd python && cp pyproject_xpu.toml pyproject.toml"
-  echo "           pip install -e . --no-build-isolation --extra-index-url ${XPU_INDEX}"
+  echo "           pip install -e . --no-build-isolation --extra-index-url ${XPU_INDEX} --extra-index-url https://docs.sglang.io/whl/xpu/"
+  echo "           pip install --no-deps xgrammar==0.1.33"
 fi
 
 if [[ "${VERIFY_RC}" -ne 0 ]]; then

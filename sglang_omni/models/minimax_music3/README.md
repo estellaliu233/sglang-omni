@@ -14,7 +14,7 @@ CUDA_VISIBLE_DEVICES=0,1 sgl-omni serve --model-path MiniMaxAI/MiniMax-Music3 --
 Install from a checkout with `uv pip uninstall -y flashinfer-cubin && uv pip install -e .`.
 MiniMax Music 3's DIT imports `sglang.multimodal_gen`; those packages are pinned
 in `pyproject.toml`. A leftover `flashinfer-cubin` wheel cannot match
-`flashinfer-python==0.6.14` (no cubin 0.6.14 exists on PyPI) and will fail the
+`flashinfer-python==0.6.17` (no cubin 0.6.17 exists on PyPI) and will fail the
 import. See [the cookbook](../../../docs/cookbook/minimax_music3.md)
 for the full request contract.
 
@@ -44,6 +44,8 @@ the model may end the song before reaching it.
 
 See [the cookbook](../../../docs/cookbook/minimax_music3.md) for the full
 request contract, the parameters this model rejects, and worked examples.
+
+Apple Silicon serving uses the native C++ `music3_server`. Pass `--stage-offload-components ar,dit` to load AR/RVQ and acoustic weights in sequence; omit it to keep both resident. See the cookbook's [native MLX instructions](../../../docs/cookbook/minimax_music3.md#apple-silicon-native-mlx) for the build and launch commands.
 
 ## Development
 

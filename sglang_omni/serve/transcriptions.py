@@ -13,10 +13,18 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 
 from sglang_omni.client import Client, ClientError, GenerateRequest
-from sglang_omni.config import AudioChunkingConfig
+from sglang_omni.config import ResolvedAudioChunking
+from sglang_omni.scheduling.types import MAX_BEAM_WIDTH, SpecTokensDetailsDict
 from sglang_omni.serve import speech_to_text
-from sglang_omni.serve.openai_errors import is_bad_request_error
-from sglang_omni.serve.protocol import TranscriptionResponse, TranscriptionUsage
+from sglang_omni.serve.openai_errors import generation_error_status_code
+from sglang_omni.serve.protocol import (
+    SglExt,
+    TranscriptionHypothesis,
+    TranscriptionResponse,
+    TranscriptionUsage,
+    build_sglext,
+)
+from sglang_omni.serve.transcription_adapters import TranscriptionAdapter
 from sglang_omni.serve.transcription_chunking import (
     ChunkPlan,
     ChunkSpan,
@@ -29,17 +37,35 @@ from sglang_omni.serve.transcription_chunking import (
 logger = logging.getLogger(__name__)
 
 TRANSCRIPTIONS_ENDPOINT = "/v1/audio/transcriptions"
+TRANSCRIPTION_RESPONSE_FORMATS = (
+    speech_to_text.DEFAULT_RESPONSE_FORMATS | speech_to_text.SEGMENT_RESPONSE_FORMATS
+)
+# note (zhaochenyang20): libsndfile reads every WAV chunk header, those after the data chunk too, and libFLAC every metadata block, so only headers it reads exactly as declared are read on the event loop.
+EVENT_LOOP_WAV_CHUNK_IDS = frozenset(
+    (b"fmt ", b"fact", b"data", b"JUNK", b"FLLR", b"PAD ", b"_PMX", b"iXML", b"bext")
+)
+# PCM, IEEE float, A-law and mu-law; libsndfile decodes audio to open any other WAV codec, and none of those states an exact sample count.
+EXACT_LENGTH_WAV_FORMAT_TAGS = frozenset((1, 3, 6, 7))
+WAVE_FORMAT_EXTENSIBLE = 0xFFFE
+MIN_WAV_FMT_BYTES = 16
+WAVE_FORMAT_EXTENSIBLE_FMT_BYTES = 40
+WAV_FACT_FRAME_COUNT_BYTES = 4
+MAX_EVENT_LOOP_FLAC_METADATA_BYTES = 16384
+MAX_EVENT_LOOP_VORBIS_COMMENT_BYTES = 1024
+FLAC_LAST_METADATA_BLOCK_FLAG = 0x80
+FLAC_VORBIS_COMMENT_BLOCK_TYPE = 4
 
-_first_transcription_chunk = speech_to_text._first_speech_to_text_chunk
+_first_transcription_chunk = speech_to_text.first_speech_to_text_chunk
 _transcription_stream = speech_to_text.speech_to_text_stream
-_cancel_task_bounded = speech_to_text._cancel_task_bounded
-_wait_for_request_disconnect = speech_to_text._wait_for_request_disconnect
+_cancel_task_bounded = speech_to_text.cancel_task_bounded
+_wait_for_request_disconnect = speech_to_text.wait_for_request_disconnect
 _probe_audio_duration = speech_to_text.probe_audio_duration
 build_transcription_generate_request = (
     speech_to_text.build_speech_to_text_generate_request
 )
 
 __all__ = [
+    "LongAudioAdmission",
     "_first_transcription_chunk",
     "_transcription_stream",
     "build_transcription_generate_request",
@@ -47,7 +73,145 @@ __all__ = [
 ]
 
 
+class LongAudioAdmission:
+    """Process-wide cap on long uploads that hold a decoded waveform."""
+
+    def __init__(self, limit: int) -> None:
+        if limit < 1:
+            raise ValueError(f"limit must be at least 1, got {limit}")
+        else:
+            pass
+        self.limit = int(limit)
+        self.active = 0
+
+    def try_acquire(self) -> bool:
+        if self.active >= self.limit:
+            return False
+        else:
+            pass
+        self.active += 1
+        return True
+
+    def release(self) -> None:
+        if self.active <= 0:
+            raise RuntimeError("release() without a matching acquire")
+        else:
+            pass
+        self.active -= 1
+
+    def acquire_or_reject(self) -> None:
+        if self.try_acquire():
+            return
+        else:
+            pass
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Too many long-audio transcriptions in flight "
+                f"(limit {self.limit}); retry later, or raise "
+                "audio_chunking.max_concurrent_long_audio_requests"
+            ),
+        )
+
+
+def has_bounded_cost_wav_or_flac_header(audio_bytes: bytes) -> bool:
+    """Whether libsndfile reads this WAV or FLAC header in bounded time without decoding audio."""
+    if audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
+        chunk_ids: set[bytes] = set()
+        fmt_chunk = b""
+        offset = 12
+        while offset + 8 <= len(audio_bytes):
+            chunk_id = audio_bytes[offset : offset + 4]
+            chunk_size = int.from_bytes(audio_bytes[offset + 4 : offset + 8], "little")
+            # note (zhaochenyang20): libsndfile does not consume a repeated fmt chunk and reads 4 bytes from a shorter fact chunk, so it would read its next chunk header where no declared chunk starts. The fmt chunk is copied below, so one longer than the 40 bytes of the extensible format stays off the loop.
+            if (
+                chunk_id not in EVENT_LOOP_WAV_CHUNK_IDS
+                or chunk_id in chunk_ids
+                or (chunk_id == b"fact" and chunk_size < WAV_FACT_FRAME_COUNT_BYTES)
+                or (
+                    chunk_id == b"fmt "
+                    and chunk_size > WAVE_FORMAT_EXTENSIBLE_FMT_BYTES
+                )
+            ):
+                return False
+            elif chunk_id == b"fmt ":
+                fmt_chunk = audio_bytes[offset + 8 : offset + 8 + chunk_size]
+            else:
+                pass
+            chunk_ids.add(chunk_id)
+            offset += 8 + chunk_size + chunk_size % 2
+        format_tag = int.from_bytes(fmt_chunk[:2], "little")
+        if (
+            format_tag == WAVE_FORMAT_EXTENSIBLE
+            and len(fmt_chunk) >= WAVE_FORMAT_EXTENSIBLE_FMT_BYTES
+        ):
+            # The SubFormat GUID after the extensible fields starts with the format tag.
+            format_tag = int.from_bytes(fmt_chunk[24:26], "little")
+        else:
+            pass
+        channels = int.from_bytes(fmt_chunk[2:4], "little")
+        block_align = int.from_bytes(fmt_chunk[12:14], "little")
+        bits_per_sample = int.from_bytes(fmt_chunk[14:16], "little")
+        # note (zhaochenyang20): libsndfile takes 24-bit samples in 4-byte containers (a block align of 4 bytes per channel) for a broken header and scans the audio, up to the whole upload, to guess their format.
+        return (
+            len(fmt_chunk) >= MIN_WAV_FMT_BYTES
+            and format_tag in EXACT_LENGTH_WAV_FORMAT_TAGS
+            and not (bits_per_sample == 24 and block_align == 4 * channels)
+        )
+    elif audio_bytes[:4] == b"fLaC":
+        block_types: set[int] = set()
+        offset = 4
+        while offset + 4 <= len(audio_bytes):
+            block_header = audio_bytes[offset]
+            block_type = block_header & ~FLAC_LAST_METADATA_BLOCK_FLAG
+            block_size = int.from_bytes(audio_bytes[offset + 1 : offset + 4], "big")
+            offset += 4 + block_size
+            if (
+                block_type in block_types
+                or offset > min(len(audio_bytes), MAX_EVENT_LOOP_FLAC_METADATA_BYTES)
+                or (
+                    block_type == FLAC_VORBIS_COMMENT_BLOCK_TYPE
+                    and block_size > MAX_EVENT_LOOP_VORBIS_COMMENT_BYTES
+                )
+            ):
+                return False
+            elif block_header & FLAC_LAST_METADATA_BLOCK_FLAG:
+                return True
+            else:
+                block_types.add(block_type)
+        return False
+    else:
+        return False
+
+
+async def probe_upload_duration_s(
+    audio_bytes: bytes, chunking: ResolvedAudioChunking
+) -> float:
+    """Seconds of audio in the upload, the value probe_audio_duration returns.
+
+    A pipeline that opts in reads a WAV/FLAC header of bounded cost on the event loop, which costs less than a worker-thread hop; every other upload is probed on a worker thread.
+    """
+    if (
+        chunking.probe_wav_flac_duration_on_event_loop
+        and has_bounded_cost_wav_or_flac_header(audio_bytes)
+    ):
+        duration_s = speech_to_text.soundfile_duration(audio_bytes)
+        if duration_s > 0:
+            return duration_s
+        else:
+            return await asyncio.to_thread(speech_to_text.av_duration, audio_bytes)
+    else:
+        return await asyncio.to_thread(_probe_audio_duration, audio_bytes)
+
+
 def register_transcriptions(app: FastAPI) -> None:
+    if app.state.audio_chunking.probe_wav_flac_duration_on_event_loop:
+        logger.info(
+            "Transcription uploads read WAV/FLAC duration headers on the event loop"
+        )
+    else:
+        pass
+
     @app.post(TRANSCRIPTIONS_ENDPOINT)
     async def create_transcription(
         request: Request,
@@ -59,34 +223,93 @@ def register_transcriptions(app: FastAPI) -> None:
         default_model: str = app.state.model_name
         request_id = f"transcription-{uuid.uuid4()}"
 
+        response_format = form.response_format.strip().lower()
+        segment_timestamps = response_format in speech_to_text.SEGMENT_RESPONSE_FORMATS
+        adapter = speech_to_text.resolve_speech_to_text_adapter(
+            getattr(app.state, "architectures", None)
+        )
+        beam_width = form.beam_width or 1
+        returns_start_of_transcript_probabilities = (
+            form.return_no_speech_prob or form.return_language_probability
+        )
+        if segment_timestamps and not adapter.supports_segment_timestamps:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"response_format {response_format!r} "
+                    "requires a segment-timestamp capability"
+                ),
+            )
+        elif beam_width > 1 and not adapter.supports_beam_search:
+            raise HTTPException(
+                status_code=400,
+                detail="beam_width > 1 requires a beam-search capability",
+            )
+        elif beam_width > MAX_BEAM_WIDTH:
+            raise HTTPException(
+                status_code=400,
+                detail=f"beam_width must be at most {MAX_BEAM_WIDTH}, got {beam_width}",
+            )
+        elif beam_width > 1 and form.stream:
+            raise HTTPException(
+                status_code=400,
+                detail="beam_width > 1 returns final transcripts only; set stream=false",
+            )
+        elif beam_width > 1 and (form.temperature or 0.0) > 0.0:
+            # note (zhumengzhiren): the request builder rejects this too, but only after the upload is decoded.
+            raise HTTPException(
+                status_code=400,
+                detail="beam_width > 1 needs temperature 0; beam search is deterministic",
+            )
+        elif returns_start_of_transcript_probabilities and form.stream:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "return_no_speech_prob and return_language_probability "
+                    "come with the final transcript; set stream=false"
+                ),
+            )
+        else:
+            pass
+
         # TODO(Ratish): add the same pre-parser body limit used by voice uploads
         # once transcription upload limits are defined.
         audio_bytes = await speech_to_text.read_and_validate_speech_to_text_audio(
             form.file
         )
 
-        chunking: AudioChunkingConfig = app.state.audio_chunking
+        chunking: ResolvedAudioChunking = app.state.audio_chunking
 
         if form.stream:
             speech_to_text.validate_speech_to_text_response_format(
                 form.response_format,
                 stream=True,
                 endpoint_path=TRANSCRIPTIONS_ENDPOINT,
+                response_formats=TRANSCRIPTION_RESPONSE_FORMATS,
             )
-            duration_s = await asyncio.to_thread(_probe_audio_duration, audio_bytes)
+            duration_s = await probe_upload_duration_s(audio_bytes, chunking)
             if (
                 chunking.allow_audio_chunking
                 and duration_s > chunking.stream_clip_limit_s
             ):
+                if (
+                    chunking.max_total_audio_s is not None
+                    and chunking.max_total_audio_s <= chunking.stream_clip_limit_s
+                ):
+                    recovery = "use a shorter audio file"
+                else:
+                    recovery = (
+                        "use stream=false, which transcribes long audio in chunks"
+                    )
                 raise HTTPException(
                     status_code=400,
                     detail=(
                         "stream=true does not support audio longer than "
-                        f"{chunking.stream_clip_limit_s:g} seconds; "
-                        "use stream=false, which transcribes long audio in "
-                        "chunks"
+                        f"{chunking.stream_clip_limit_s:g} seconds; {recovery}"
                     ),
                 )
+            else:
+                pass
             gen_req = speech_to_text.build_speech_to_text_generate_request(
                 audio_bytes=audio_bytes,
                 filename=form.file.filename,
@@ -95,6 +318,7 @@ def register_transcriptions(app: FastAPI) -> None:
                 language=form.language,
                 prompt=form.prompt,
                 temperature=form.temperature,
+                repetition_penalty=form.repetition_penalty,
                 max_new_tokens=form.max_new_tokens,
                 stream=True,
             )
@@ -106,61 +330,203 @@ def register_transcriptions(app: FastAPI) -> None:
                 audio_bytes=audio_bytes,
                 architectures=getattr(app.state, "architectures", None),
                 duration_s=duration_s,
+                return_spec_tokens_details=form.return_spec_tokens_details,
             )
+        else:
+            pass
 
-        duration_s = await asyncio.to_thread(_probe_audio_duration, audio_bytes)
-        plan: ChunkPlan | None = None
+        duration_s = await probe_upload_duration_s(audio_bytes, chunking)
+        admission: LongAudioAdmission = app.state.long_audio_admission
+        admitted = False
         if needs_chunking(duration_s, chunking):
+            if beam_width > 1:
+                # Reject before the long-audio slot and the decode: a full slot would answer 503 to a request that can never succeed.
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "beam_width > 1 does not support audio long enough to be split into "
+                        "chunks, because per-chunk N-best lists do not form an N-best for the file"
+                    ),
+                )
+            elif returns_start_of_transcript_probabilities:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        "return_no_speech_prob and return_language_probability do not support "
+                        "audio long enough to be split into chunks, because each chunk has its own"
+                    ),
+                )
+            else:
+                pass
             try:
                 # Check duration before decoding: a small compressed file can
                 # hold hours of audio, and decoding that eats gigabytes.
                 check_total_duration(duration_s, chunking)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
-            # Decode + split in a worker thread: decoding a long file is pure
-            # CPU and would stall the event loop.
-            plan = await asyncio.to_thread(plan_audio_chunks, audio_bytes, chunking)
-            if plan is not None:
-                try:
-                    # The probe admitted the decode on header metadata, which
-                    # can under-measure estimated containers; the plan knows
-                    # the decoded duration, so re-enforce the cap on truth.
-                    check_total_duration(plan.duration_s, chunking)
-                except ValueError as exc:
-                    raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        if plan is None:
-            gen_req = speech_to_text.build_speech_to_text_generate_request(
-                audio_bytes=audio_bytes,
-                filename=form.file.filename,
-                content_type=form.file.content_type,
-                model=form.model or default_model,
-                language=form.language,
-                prompt=form.prompt,
-                temperature=form.temperature,
-                max_new_tokens=form.max_new_tokens,
-            )
-            result = await speech_to_text.complete_speech_to_text_request(
-                client,
-                gen_req,
-                request_id=request_id,
-                error_log_message="Error transcribing audio for request %s",
-            )
-            return speech_to_text.assemble_speech_to_text_response(
-                text=result.text,
-                response_format=form.response_format,
-                endpoint_path=TRANSCRIPTIONS_ENDPOINT,
-                task="transcribe",
-                language=form.language,
-                audio_bytes=audio_bytes,
-                architectures=getattr(app.state, "architectures", None),
-                duration_s=duration_s,
-            )
-
+            admission.acquire_or_reject()
+            admitted = True
+        else:
+            pass
         try:
-            chunk_texts = await _await_transcription_with_disconnect_abort(
+            plan: ChunkPlan | None = None
+            if admitted:
+                plan = await plan_admitted_upload(audio_bytes, chunking)
+            else:
+                pass
+            if plan is None and admitted:
+                admission.release()
+                admitted = False
+            else:
+                pass
+            return await transcribe_planned_upload(
                 request,
-                _transcribe_audio_chunks(
+                app,
+                form,
+                plan=plan,
+                audio_bytes=audio_bytes,
+                duration_s=duration_s,
+                request_id=request_id,
+                segment_timestamps=segment_timestamps,
+            )
+        finally:
+            if admitted:
+                admission.release()
+            else:
+                pass
+
+
+async def plan_admitted_upload(
+    audio_bytes: bytes, chunking: ResolvedAudioChunking
+) -> ChunkPlan | None:
+    """Decode and split an admitted long upload; None when it fits one chunk."""
+    # Note (Jeffro): Decode + split in a worker thread: decoding a long file
+    # is pure CPU and would stall the event loop.
+    plan = await asyncio.to_thread(plan_audio_chunks, audio_bytes, chunking)
+    if plan is not None:
+        try:
+            # The probe admitted the decode on header metadata, which
+            # can under-measure estimated containers; the plan knows
+            # the decoded duration, so re-enforce the cap on truth.
+            check_total_duration(plan.duration_s, chunking)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    else:
+        pass
+    return plan
+
+
+async def transcribe_planned_upload(
+    request: Request,
+    app: FastAPI,
+    form: speech_to_text.SpeechToTextForm,
+    *,
+    plan: ChunkPlan | None,
+    audio_bytes: bytes,
+    duration_s: float | None,
+    request_id: str,
+    segment_timestamps: bool,
+) -> Response:
+    """The non-stream path after planning: one request, or one per chunk."""
+    client: Client = app.state.client
+    default_model: str = app.state.model_name
+    chunking: ResolvedAudioChunking = app.state.audio_chunking
+
+    if (
+        plan is not None
+        and form.response_format.strip().lower()
+        in speech_to_text.SEGMENT_RESPONSE_FORMATS
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"response_format {form.response_format.strip().lower()!r} "
+                "does not support chunked transcription because chunk "
+                "boundary timestamps are not model-derived"
+            ),
+        )
+    else:
+        pass
+
+    if plan is None:
+        gen_req = speech_to_text.build_speech_to_text_generate_request(
+            audio_bytes=audio_bytes,
+            filename=form.file.filename,
+            content_type=form.file.content_type,
+            model=form.model or default_model,
+            language=form.language,
+            prompt=form.prompt,
+            temperature=form.temperature,
+            repetition_penalty=form.repetition_penalty,
+            max_new_tokens=form.max_new_tokens,
+            segment_timestamps=segment_timestamps,
+            beam_width=form.beam_width,
+            beam_search_diversity_rate=form.beam_search_diversity_rate,
+            beam_search_diversity_mode=form.beam_search_diversity_mode,
+            beam_search_length_penalty=form.beam_search_length_penalty,
+            beam_search_early_stopping=form.beam_search_early_stopping,
+        )
+        result = await speech_to_text.complete_speech_to_text_request(
+            request,
+            client,
+            gen_req,
+            request_id=request_id,
+            error_log_message="Error transcribing audio for request %s",
+        )
+        adapter = speech_to_text.resolve_speech_to_text_adapter(
+            getattr(app.state, "architectures", None)
+        )
+        n_best = (
+            None
+            if result.n_best is None
+            else [
+                TranscriptionHypothesis(
+                    text=adapter.postprocess_text(hypothesis.text),
+                    cum_logprob=hypothesis.cum_logprob,
+                    score=hypothesis.score,
+                    finish_reason=hypothesis.finish_reason,
+                    token_ids=list(hypothesis.token_ids),
+                    token_logprobs=list(hypothesis.token_logprobs),
+                )
+                for hypothesis in result.n_best
+            ]
+        )
+        return speech_to_text.assemble_speech_to_text_response(
+            text=result.text,
+            response_format=form.response_format,
+            endpoint_path=TRANSCRIPTIONS_ENDPOINT,
+            task="transcribe",
+            language=result.language or form.language,
+            audio_bytes=audio_bytes,
+            architectures=getattr(app.state, "architectures", None),
+            duration_s=duration_s,
+            response_formats=TRANSCRIPTION_RESPONSE_FORMATS,
+            finish_reason=result.finish_reason,
+            sglext=build_sglext(
+                form.return_spec_tokens_details,
+                result.spec_tokens_details,
+                n_best,
+                no_speech_prob=(
+                    result.no_speech_prob if form.return_no_speech_prob else None
+                ),
+                language_probability=(
+                    result.language_probability
+                    if form.return_language_probability
+                    else None
+                ),
+            ),
+        )
+    else:
+        pass
+
+    try:
+        adapter = speech_to_text.resolve_speech_to_text_adapter(
+            getattr(app.state, "architectures", None)
+        )
+        chunk_texts, finish_reason, spec_tokens_details = (
+            await await_transcription_with_disconnect_abort(
+                request,
+                transcribe_audio_chunks(
                     client,
                     plan,
                     request_id=request_id,
@@ -169,33 +535,97 @@ def register_transcriptions(app: FastAPI) -> None:
                     language=form.language,
                     prompt=form.prompt,
                     temperature=form.temperature,
+                    repetition_penalty=form.repetition_penalty,
                     max_new_tokens=form.max_new_tokens,
                     max_concurrent=chunking.max_concurrent_chunks,
+                    condition_on_previous_text=chunking.condition_on_previous_text,
+                    adapter=adapter,
                 ),
             )
-        except ClientError as exc:
-            if is_bad_request_error(exc):
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
-        except (HTTPException, asyncio.CancelledError):
-            raise
-        except Exception as exc:
-            if is_bad_request_error(exc):
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
-            logger.exception("Error transcribing audio for request %s", request_id)
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
-        text = join_transcript_parts(chunk_texts)
-        return _assemble_chunked_response(
-            text=text,
-            response_format=form.response_format,
-            language=form.language,
-            plan=plan,
-            chunk_texts=chunk_texts,
-            architectures=getattr(app.state, "architectures", None),
         )
+    except ClientError as exc:
+        raise HTTPException(
+            status_code=generation_error_status_code(exc), detail=str(exc)
+        ) from exc
+    except (HTTPException, asyncio.CancelledError):
+        raise
+    except Exception as exc:
+        status_code = generation_error_status_code(exc)
+        if status_code == 500:
+            logger.exception("Error transcribing audio for request %s", request_id)
+        else:
+            pass
+        raise HTTPException(status_code=status_code, detail=str(exc)) from exc
+    text = join_transcript_parts(chunk_texts)
+    return assemble_chunked_response(
+        text=text,
+        response_format=form.response_format,
+        language=form.language,
+        plan=plan,
+        chunk_texts=chunk_texts,
+        architectures=getattr(app.state, "architectures", None),
+        finish_reason=finish_reason,
+        sglext=build_sglext(form.return_spec_tokens_details, spec_tokens_details),
+    )
 
 
-def _assemble_chunked_response(
+def chunked_finish_reason(reasons: list[str | None]) -> str | None:
+    """A chunked upload is truncated when any kept chunk stops on length."""
+    if any(reason == "length" for reason in reasons):
+        return "length"
+    else:
+        return None
+
+
+def chunked_spec_tokens_details(
+    chunk_details: list[SpecTokensDetailsDict | None],
+) -> SpecTokensDetailsDict | None:
+    """Speculative decoding statistics of a chunked upload: the counts of its kept chunks, summed.
+
+    A chunk reports none when it is silent or no verify decoded it, and so does the upload when every chunk does.
+    """
+    reported_details = [details for details in chunk_details if details is not None]
+    if not reported_details:
+        return None
+    else:
+        pass
+    verify_count = sum(details["spec_verify_ct"] for details in reported_details)
+    correct_draft_count = sum(
+        details["spec_num_correct_drafts"] for details in reported_details
+    )
+    # A request's histogram grows to the most drafts one of its verifies accepted, so chunks differ in length.
+    histogram = [0] * max(
+        len(details["spec_correct_drafts_histogram"]) for details in reported_details
+    )
+    for details in reported_details:
+        for accepted_draft_count, verify_rounds in enumerate(
+            details["spec_correct_drafts_histogram"]
+        ):
+            histogram[accepted_draft_count] += verify_rounds
+    upload_details = SpecTokensDetailsDict(
+        # A chunk's accept length is its output tokens over its verifies, so weighting by verifies gives the upload's tokens over its verifies.
+        spec_accept_length=sum(
+            details["spec_accept_length"] * details["spec_verify_ct"]
+            for details in reported_details
+        )
+        / verify_count,
+        spec_num_correct_drafts=correct_draft_count,
+        spec_verify_ct=verify_count,
+        spec_correct_drafts_histogram=histogram,
+    )
+    # A chunk leaves the proposed count out under an adaptive draft width, and the upload's rate needs every chunk's.
+    if all("spec_num_proposed_drafts" in details for details in reported_details):
+        proposed_draft_count = sum(
+            details["spec_num_proposed_drafts"] for details in reported_details
+        )
+        upload_details["spec_num_proposed_drafts"] = proposed_draft_count
+        upload_details["spec_accept_rate"] = correct_draft_count / proposed_draft_count
+    else:
+        pass
+    return upload_details
+
+
+def assemble_chunked_response(
     *,
     text: str,
     response_format: str,
@@ -203,6 +633,8 @@ def _assemble_chunked_response(
     plan: ChunkPlan,
     chunk_texts: list[str],
     architectures: list[str] | None,
+    finish_reason: str | None = None,
+    sglext: SglExt | None = None,
 ) -> Response:
     """Chunk-aware sibling of speech_to_text.assemble_speech_to_text_response.
 
@@ -216,11 +648,17 @@ def _assemble_chunked_response(
         stream=False,
         endpoint_path=TRANSCRIPTIONS_ENDPOINT,
     )
-    if normalized_response_format == "text":
-        return PlainTextResponse(text)
-
     adapter = speech_to_text.resolve_speech_to_text_adapter(architectures)
-    text = adapter.postprocess_text(text)
+    raw_text = text
+    headers = speech_to_text.truncation_headers(finish_reason)
+    visible_finish_reason = speech_to_text.reported_truncation(finish_reason)
+    if normalized_response_format == "text":
+        return PlainTextResponse(raw_text, headers=headers)
+    else:
+        pass
+
+    text = adapter.postprocess_text(raw_text)
+
     duration_s = plan.duration_s
     usage = (
         TranscriptionUsage(seconds=math.ceil(duration_s)) if duration_s > 0 else None
@@ -237,15 +675,22 @@ def _assemble_chunked_response(
         )
         response.task = "transcribe"
         response.usage = usage
-        return JSONResponse(content=response.model_dump(exclude_none=True))
-    return JSONResponse(
-        content=TranscriptionResponse(text=text, usage=usage).model_dump(
-            exclude_none=True
+        response.finish_reason = visible_finish_reason
+        response.sglext = sglext
+        return JSONResponse(
+            content=response.model_dump(exclude_none=True), headers=headers
         )
+    else:
+        pass
+    return JSONResponse(
+        content=TranscriptionResponse(
+            text=text, usage=usage, finish_reason=visible_finish_reason, sglext=sglext
+        ).model_dump(exclude_none=True),
+        headers=headers,
     )
 
 
-def _build_chunk_generate_request(
+def build_chunk_generate_request(
     chunk_bytes: bytes,
     *,
     model: str,
@@ -253,6 +698,7 @@ def _build_chunk_generate_request(
     language: str | None,
     prompt: str | None,
     temperature: float | None,
+    repetition_penalty: float | None,
     max_new_tokens: int | None,
     stream: bool = False,
 ) -> GenerateRequest:
@@ -266,12 +712,13 @@ def _build_chunk_generate_request(
         language=language,
         prompt=prompt,
         temperature=temperature,
+        repetition_penalty=repetition_penalty,
         max_new_tokens=max_new_tokens,
         stream=stream,
     )
 
 
-async def _transcribe_audio_chunks(
+async def transcribe_audio_chunks(
     client: Client,
     plan: ChunkPlan,
     *,
@@ -281,15 +728,22 @@ async def _transcribe_audio_chunks(
     language: str | None,
     prompt: str | None,
     temperature: float | None,
+    repetition_penalty: float | None,
     max_new_tokens: int | None,
     max_concurrent: int,
-) -> list[str]:
+    condition_on_previous_text: bool,
+    adapter: TranscriptionAdapter,
+) -> tuple[list[str], str | None, SpecTokensDetailsDict | None]:
     """Transcribe the chunks of a plan, returning one text per chunk.
 
-    Texts come back in span order no matter which chunk finishes first
-    (asyncio.gather preserves input order); the caller joins them and,
-    for verbose_json, pairs them with the spans' timestamps. Up to
-    max_concurrent chunks run in the engine at once.
+    The second value is length when any kept chunk stopped on the token
+    budget, and the third sums the kept chunks' speculative decoding
+    statistics. A retried chunk keeps the retry's reason and statistics.
+
+    Independent chunks run up to max_concurrent at once and return in span
+    order. When previous-text conditioning is enabled, capable adapters instead
+    run speech chunks in order and may retry once without context, while
+    separate transcription requests remain concurrent.
 
     Any chunk failing fails the whole request. The error names the chunk and
     its time range to make sure the failure is diagnosable.
@@ -297,23 +751,32 @@ async def _transcribe_audio_chunks(
     semaphore = asyncio.Semaphore(max_concurrent)
     in_flight: set[str] = set()
 
-    async def run_chunk(span: ChunkSpan) -> str:
+    async def run_chunk(
+        span: ChunkSpan,
+        *,
+        chunk_prompt: str | None,
+        retry: bool = False,
+    ) -> tuple[str, str | None, SpecTokensDetailsDict | None]:
         if not span.has_speech:
-            return ""
+            return "", None, None
+        else:
+            pass
         async with semaphore:
             # Encode inside the semaphore so at most max_concurrent chunk
             # WAVs exist at a time.
             chunk_bytes = await asyncio.to_thread(plan.encode, span)
-            gen_req = _build_chunk_generate_request(
+            gen_req = build_chunk_generate_request(
                 chunk_bytes,
                 model=model,
                 filename=filename,
                 language=language,
-                prompt=prompt,
+                prompt=chunk_prompt,
                 temperature=temperature,
+                repetition_penalty=repetition_penalty,
                 max_new_tokens=max_new_tokens,
             )
-            chunk_request_id = f"{request_id}-chunk-{span.index}"
+            retry_suffix = "-retry" if retry else ""
+            chunk_request_id = f"{request_id}-chunk-{span.index}{retry_suffix}"
             in_flight.add(chunk_request_id)
             # in_flight lists engine requests that may still be running.
             # Cancelling our local task does NOT stop the engine -- the
@@ -332,11 +795,67 @@ async def _transcribe_audio_chunks(
                     f"({span.start_s:.1f}s-{span.end_s:.1f}s): {exc}"
                 ) from exc
             in_flight.discard(chunk_request_id)
-            return result.text
+            return result.text, result.finish_reason, result.spec_tokens_details
 
-    tasks = [asyncio.create_task(run_chunk(span)) for span in plan.spans]
+    tasks: list[asyncio.Task[tuple[str, str | None, SpecTokensDetailsDict | None]]] = []
     try:
-        texts = await asyncio.gather(*tasks)
+        if condition_on_previous_text and adapter.requires_ordered_chunk_decoding:
+            texts: list[str] = []
+            reasons: list[str | None] = []
+            chunk_details: list[SpecTokensDetailsDict | None] = []
+            previous_text: str | None = None
+            is_first_decoded_chunk = True
+            for span in plan.spans:
+                if not span.has_speech:
+                    texts.append("")
+                    reasons.append(None)
+                    chunk_details.append(None)
+                    continue
+                else:
+                    pass
+                chunk_prompt = adapter.chunk_prompt(
+                    caller_prompt=prompt,
+                    previous_text=previous_text,
+                    is_first_decoded_chunk=is_first_decoded_chunk,
+                )
+                text, reason, details = await run_chunk(span, chunk_prompt=chunk_prompt)
+                should_retry = await asyncio.to_thread(
+                    adapter.should_retry_chunk_without_context,
+                    text,
+                )
+                if should_retry:
+                    text, reason, details = await run_chunk(
+                        span,
+                        chunk_prompt=None,
+                        retry=True,
+                    )
+                else:
+                    pass
+                texts.append(text)
+                reasons.append(reason)
+                chunk_details.append(details)
+                previous_text = text
+                is_first_decoded_chunk = False
+            return (
+                texts,
+                chunked_finish_reason(reasons),
+                chunked_spec_tokens_details(chunk_details),
+            )
+        else:
+            pass
+
+        tasks = [
+            asyncio.create_task(run_chunk(span, chunk_prompt=prompt))
+            for span in plan.spans
+        ]
+        outcomes = await asyncio.gather(*tasks)
+        return (
+            [text for text, _reason, _details in outcomes],
+            chunked_finish_reason([reason for _text, reason, _details in outcomes]),
+            chunked_spec_tokens_details(
+                [details for _text, _reason, details in outcomes]
+            ),
+        )
     except BaseException:
         # One chunk failed (or we were cancelled by a client disconnect).
         # in_flight holds every chunk whose engine request has not finished,
@@ -352,13 +871,12 @@ async def _transcribe_audio_chunks(
             except Exception:
                 logger.warning("Failed to abort chunk request %s", chunk_request_id)
         raise
-    return texts
 
 
-async def _await_transcription_with_disconnect_abort(
+async def await_transcription_with_disconnect_abort(
     request: Request,
-    work: Awaitable[list[str]],
-) -> list[str]:
+    work: Awaitable[tuple[list[str], str | None, SpecTokensDetailsDict | None]],
+) -> tuple[list[str], str | None, SpecTokensDetailsDict | None]:
     """Run chunked transcription while watching for client disconnect.
 
     The non-stream handler has no response-owned disconnect watcher, so
@@ -375,11 +893,17 @@ async def _await_transcription_with_disconnect_abort(
         )
         if work_task in done:  # transcription completed first
             return work_task.result()
+        else:
+            pass
         raise asyncio.CancelledError
     finally:
         # Clean up both tasks on every exit, otherwise the work task keeps
         # running and nobody aborts its engine requests.
         if not work_task.done():
             await _cancel_task_bounded(work_task)
+        else:
+            pass
         if not disconnect_task.done():
             await _cancel_task_bounded(disconnect_task)
+        else:
+            pass

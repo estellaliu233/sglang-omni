@@ -16,6 +16,8 @@ def resolve_local_model_dir(model_path: str) -> str:
     path = Path(model_path)
     if path.exists():
         return str(path)
+    else:
+        pass
 
     try:
         return str(resolve_model_path(model_path, local_files_only=True))
@@ -30,6 +32,6 @@ def resolve_local_model_dir(model_path: str) -> str:
 
 def load_llada2_tokenizer(model_path: str):
     """Load LLaDA2 tokenizer from model checkpoint."""
-    from sglang.srt.utils.hf_transformers_utils import get_tokenizer
+    from sglang.srt.hf_transformers import get_tokenizer
 
     return get_tokenizer(model_path, trust_remote_code=True)

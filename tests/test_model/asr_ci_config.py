@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Model presets and thresholds for the SeedTTS ASR CI (ASR CI stage 2).
+"""Model presets and thresholds for the SeedTTS ASR CI job.
 
 Mirrors tests/test_model/tts_ci_config.py: each preset bundles the model
 path and calibrated gate thresholds for one ASR model, and CI selects one
@@ -8,10 +8,11 @@ preset per run through the ASR_CI_MODEL environment variable (or the
 model-agnostic and reads everything model-specific from the selected preset.
 
 Threshold constants live here (not in the test file) so that the
-tune-ci-thresholds skill can read and rewrite them; the skill locates this
+calibrate-h100-ci skill can read and rewrite them; the skill locates this
 file through the `threshold_file` key in
-.claude/skills/tune-ci-thresholds/models/asr/config.yaml and claims each
-preset's constants by name prefix (e.g. ^FUN_ASR_).
+skills/calibrate-h100-ci/calibration/models/asr/config.yaml in the private
+sglang-omni-calibration repository and claims each preset's constants by
+name prefix (e.g. ^FUN_ASR_).
 """
 
 from __future__ import annotations
@@ -19,7 +20,11 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
-from benchmarks.tasks.asr import FUN_ASR_MODEL_PATH, QWEN3_ASR_MODEL_PATH
+from benchmarks.tasks.asr import (
+    FUN_ASR_MODEL_PATH,
+    OMNI_WHISPER_MODEL_PATH,
+    QWEN3_ASR_MODEL_PATH,
+)
 from tests.utils import apply_wer_slack
 
 
@@ -46,6 +51,25 @@ class AsrCiPreset:
     # note (Jeffro): False means threshold assertions are skipped while a
     # newly onboarded model awaits calibration;
     gate_thresholds: bool = True
+    revision: str | None = None
+
+    def resolved_model_path(self) -> str:
+        """The weights path to serve: a pinned local snapshot, or the repo id."""
+        if self.revision is None:
+            return self.model_path
+        from huggingface_hub import snapshot_download
+
+        try:
+            return snapshot_download(
+                self.model_path, revision=self.revision, local_files_only=True
+            )
+        except Exception as exc:
+            raise RuntimeError(
+                f"pinned snapshot {self.model_path}@{self.revision[:12]} is "
+                "not in the local HF cache; run "
+                ".github/scripts/ensure_hf_models.sh, or: "
+                f"hf download {self.model_path} --revision {self.revision}"
+            ) from exc
 
 
 # Slack factors applied to worst-of-N reference values to derive CI gates.
@@ -55,16 +79,49 @@ THRESHOLD_SLACK_HIGHER = 0.9
 THRESHOLD_SLACK_LOWER = 1.1
 
 
-# note (Jeffro): thresholds ported from #1220.
+# note (Ruilin Gao): Worst of six H100 DP2 SeedTTS runs at the default max_running_requests=64 with default DFlash (0.5 ms hold), Rust router, c96 and 192 warmup requests on 2026-11-21.
+ARK_ASR_EN_CORPUS_WER_MAX = 0.0112
+ARK_ASR_EN_SAMPLE_WER_MAX = 0.2858
+ARK_ASR_ZH_CORPUS_WER_MAX = 0.009
+ARK_ASR_ZH_SAMPLE_WER_MAX = 0.25
+ARK_ASR_THROUGHPUT_MIN = 370.022
+ARK_ASR_LATENCY_MEAN_MAX_S = 0.245
+ARK_ASR_LATENCY_P95_MAX_S = 0.44448983124457286
+ARK_ASR_RTF_MEAN_MAX = 0.05323417100911915
+ARK_ASR_RTF_P95_MAX = 0.0977
+
+ARK_ASR_EN_CORPUS_WER_THRESHOLD = apply_wer_slack(
+    ARK_ASR_EN_CORPUS_WER_MAX, THRESHOLD_SLACK_LOWER
+)
+ARK_ASR_EN_SAMPLE_WER_THRESHOLD = apply_wer_slack(
+    ARK_ASR_EN_SAMPLE_WER_MAX, THRESHOLD_SLACK_LOWER
+)
+ARK_ASR_ZH_CORPUS_WER_THRESHOLD = apply_wer_slack(
+    ARK_ASR_ZH_CORPUS_WER_MAX, THRESHOLD_SLACK_LOWER
+)
+ARK_ASR_ZH_SAMPLE_WER_THRESHOLD = apply_wer_slack(
+    ARK_ASR_ZH_SAMPLE_WER_MAX, THRESHOLD_SLACK_LOWER
+)
+ARK_ASR_THROUGHPUT_THRESHOLD = round(ARK_ASR_THROUGHPUT_MIN * THRESHOLD_SLACK_HIGHER, 3)
+ARK_ASR_LATENCY_MEAN_THRESHOLD_S = round(
+    ARK_ASR_LATENCY_MEAN_MAX_S * THRESHOLD_SLACK_LOWER, 3
+)
+ARK_ASR_LATENCY_P95_THRESHOLD_S = round(
+    ARK_ASR_LATENCY_P95_MAX_S * THRESHOLD_SLACK_LOWER, 3
+)
+ARK_ASR_RTF_MEAN_THRESHOLD = round(ARK_ASR_RTF_MEAN_MAX * THRESHOLD_SLACK_LOWER, 4)
+ARK_ASR_RTF_P95_THRESHOLD = round(ARK_ASR_RTF_P95_MAX * THRESHOLD_SLACK_LOWER, 4)
+
+
 FUN_ASR_EN_CORPUS_WER_MAX = 0.0172
-FUN_ASR_EN_SAMPLE_WER_MAX = 0.3077
-FUN_ASR_ZH_CORPUS_WER_MAX = 0.0139
+FUN_ASR_EN_SAMPLE_WER_MAX = 0.2858
+FUN_ASR_ZH_CORPUS_WER_MAX = 0.014
 FUN_ASR_ZH_SAMPLE_WER_MAX = 0.8334
-FUN_ASR_THROUGHPUT_MIN = 89.57
-FUN_ASR_LATENCY_MEAN_MAX_S = 0.3510936067930957
-FUN_ASR_LATENCY_P95_MAX_S = 0.45118457402568307
-FUN_ASR_RTF_MEAN_MAX = 0.07710278345415189
-FUN_ASR_RTF_P95_MAX = 0.1161
+FUN_ASR_THROUGHPUT_MIN = 319.575
+FUN_ASR_LATENCY_MEAN_MAX_S = 0.29234771611792143
+FUN_ASR_LATENCY_P95_MAX_S = 0.6311424830462783
+FUN_ASR_RTF_MEAN_MAX = 0.06371691274173952
+FUN_ASR_RTF_P95_MAX = 0.1559
 
 FUN_ASR_EN_CORPUS_WER_THRESHOLD = apply_wer_slack(
     FUN_ASR_EN_CORPUS_WER_MAX, THRESHOLD_SLACK_LOWER
@@ -88,15 +145,15 @@ FUN_ASR_LATENCY_P95_THRESHOLD_S = round(
 FUN_ASR_RTF_MEAN_THRESHOLD = round(FUN_ASR_RTF_MEAN_MAX * THRESHOLD_SLACK_LOWER, 4)
 FUN_ASR_RTF_P95_THRESHOLD = round(FUN_ASR_RTF_P95_MAX * THRESHOLD_SLACK_LOWER, 4)
 
-QWEN3_ASR_EN_CORPUS_WER_MAX = 0.0124
+QWEN3_ASR_EN_CORPUS_WER_MAX = 0.0122
 QWEN3_ASR_EN_SAMPLE_WER_MAX = 0.1819
-QWEN3_ASR_ZH_CORPUS_WER_MAX = 0.0065
+QWEN3_ASR_ZH_CORPUS_WER_MAX = 0.0062
 QWEN3_ASR_ZH_SAMPLE_WER_MAX = 0.2106
-QWEN3_ASR_THROUGHPUT_MIN = 212.71274802047512
-QWEN3_ASR_LATENCY_MEAN_MAX_S = 0.1480239159279924
-QWEN3_ASR_LATENCY_P95_MAX_S = 0.21739053069904912
-QWEN3_ASR_RTF_MEAN_MAX = 0.0322
-QWEN3_ASR_RTF_P95_MAX = 0.0518
+QWEN3_ASR_THROUGHPUT_MIN = 576.133
+QWEN3_ASR_LATENCY_MEAN_MAX_S = 0.162
+QWEN3_ASR_LATENCY_P95_MAX_S = 0.23525044801644965
+QWEN3_ASR_RTF_MEAN_MAX = 0.0352
+QWEN3_ASR_RTF_P95_MAX = 0.053
 
 QWEN3_ASR_EN_CORPUS_WER_THRESHOLD = apply_wer_slack(
     QWEN3_ASR_EN_CORPUS_WER_MAX, THRESHOLD_SLACK_LOWER
@@ -123,7 +180,62 @@ QWEN3_ASR_RTF_MEAN_THRESHOLD = round(QWEN3_ASR_RTF_MEAN_MAX * THRESHOLD_SLACK_LO
 QWEN3_ASR_RTF_P95_THRESHOLD = round(QWEN3_ASR_RTF_P95_MAX * THRESHOLD_SLACK_LOWER, 4)
 
 
+WHISPER_ASR_EN_CORPUS_WER_MAX = 0.0138
+WHISPER_ASR_EN_SAMPLE_WER_MAX = 0.2858
+WHISPER_ASR_ZH_CORPUS_WER_MAX = 0.0665
+WHISPER_ASR_ZH_SAMPLE_WER_MAX = 0.75
+WHISPER_ASR_THROUGHPUT_MIN = 143.798
+WHISPER_ASR_LATENCY_MEAN_MAX_S = 0.6573341700799681
+WHISPER_ASR_LATENCY_P95_MAX_S = 1.08
+WHISPER_ASR_RTF_MEAN_MAX = 0.1421
+WHISPER_ASR_RTF_P95_MAX = 0.2321
+
+WHISPER_ASR_EN_CORPUS_WER_THRESHOLD = apply_wer_slack(
+    WHISPER_ASR_EN_CORPUS_WER_MAX, THRESHOLD_SLACK_LOWER
+)
+WHISPER_ASR_EN_SAMPLE_WER_THRESHOLD = apply_wer_slack(
+    WHISPER_ASR_EN_SAMPLE_WER_MAX, THRESHOLD_SLACK_LOWER
+)
+WHISPER_ASR_ZH_CORPUS_WER_THRESHOLD = apply_wer_slack(
+    WHISPER_ASR_ZH_CORPUS_WER_MAX, THRESHOLD_SLACK_LOWER
+)
+WHISPER_ASR_ZH_SAMPLE_WER_THRESHOLD = apply_wer_slack(
+    WHISPER_ASR_ZH_SAMPLE_WER_MAX, THRESHOLD_SLACK_LOWER
+)
+WHISPER_ASR_THROUGHPUT_THRESHOLD = round(
+    WHISPER_ASR_THROUGHPUT_MIN * THRESHOLD_SLACK_HIGHER, 3
+)
+WHISPER_ASR_LATENCY_MEAN_THRESHOLD_S = round(
+    WHISPER_ASR_LATENCY_MEAN_MAX_S * THRESHOLD_SLACK_LOWER, 3
+)
+WHISPER_ASR_LATENCY_P95_THRESHOLD_S = round(
+    WHISPER_ASR_LATENCY_P95_MAX_S * THRESHOLD_SLACK_LOWER, 3
+)
+WHISPER_ASR_RTF_MEAN_THRESHOLD = round(
+    WHISPER_ASR_RTF_MEAN_MAX * THRESHOLD_SLACK_LOWER, 4
+)
+WHISPER_ASR_RTF_P95_THRESHOLD = round(
+    WHISPER_ASR_RTF_P95_MAX * THRESHOLD_SLACK_LOWER, 4
+)
+
+
 ASR_CI_PRESETS: dict[str, AsrCiPreset] = {
+    "ark": AsrCiPreset(
+        model_path="AutoArk-AI/ARK-ASR-3B",
+        revision="1e28271b79edc97635783bea65abc89195a09ed3",
+        display_name="ARK-ASR-3B",
+        thresholds=AsrCiThresholdPreset(
+            en_corpus_wer_max=ARK_ASR_EN_CORPUS_WER_THRESHOLD,
+            en_sample_wer_max=ARK_ASR_EN_SAMPLE_WER_THRESHOLD,
+            zh_corpus_wer_max=ARK_ASR_ZH_CORPUS_WER_THRESHOLD,
+            zh_sample_wer_max=ARK_ASR_ZH_SAMPLE_WER_THRESHOLD,
+            throughput_min=ARK_ASR_THROUGHPUT_THRESHOLD,
+            latency_mean_max_s=ARK_ASR_LATENCY_MEAN_THRESHOLD_S,
+            latency_p95_max_s=ARK_ASR_LATENCY_P95_THRESHOLD_S,
+            rtf_mean_max=ARK_ASR_RTF_MEAN_THRESHOLD,
+            rtf_p95_max=ARK_ASR_RTF_P95_THRESHOLD,
+        ),
+    ),
     "fun": AsrCiPreset(
         model_path=FUN_ASR_MODEL_PATH,
         display_name="Fun-ASR",
@@ -152,6 +264,21 @@ ASR_CI_PRESETS: dict[str, AsrCiPreset] = {
             latency_p95_max_s=QWEN3_ASR_LATENCY_P95_THRESHOLD_S,
             rtf_mean_max=QWEN3_ASR_RTF_MEAN_THRESHOLD,
             rtf_p95_max=QWEN3_ASR_RTF_P95_THRESHOLD,
+        ),
+    ),
+    "whisper": AsrCiPreset(
+        model_path=OMNI_WHISPER_MODEL_PATH,
+        display_name="Whisper-large-v3",
+        thresholds=AsrCiThresholdPreset(
+            en_corpus_wer_max=WHISPER_ASR_EN_CORPUS_WER_THRESHOLD,
+            en_sample_wer_max=WHISPER_ASR_EN_SAMPLE_WER_THRESHOLD,
+            zh_corpus_wer_max=WHISPER_ASR_ZH_CORPUS_WER_THRESHOLD,
+            zh_sample_wer_max=WHISPER_ASR_ZH_SAMPLE_WER_THRESHOLD,
+            throughput_min=WHISPER_ASR_THROUGHPUT_THRESHOLD,
+            latency_mean_max_s=WHISPER_ASR_LATENCY_MEAN_THRESHOLD_S,
+            latency_p95_max_s=WHISPER_ASR_LATENCY_P95_THRESHOLD_S,
+            rtf_mean_max=WHISPER_ASR_RTF_MEAN_THRESHOLD,
+            rtf_p95_max=WHISPER_ASR_RTF_P95_THRESHOLD,
         ),
     ),
 }
