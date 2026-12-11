@@ -4,21 +4,39 @@ Whisper ASR checkpoints can be started through the OpenAI-compatible `/v1/audio/
 
 ## Prerequisites
 
-Install `sglang-omni` by following [Installation](../get_started/installation.md), then download a Whisper checkpoint:
+Install `sglang-omni` by following [Installation](../get_started/installation.md) or [Installation - Ascend NPU](../other_platforms/installation_npu.md), then download a Whisper checkpoint:
 
 ```bash
 hf download openai/whisper-large-v3
 ```
 
+## Ascend NPU
+
+Follow [NPU Installation](../other_platforms/installation_npu.md) and use the SGLang/CANN runtime specified in [pyproject_npu.toml](https://github.com/sgl-project/sglang-omni/blob/main/pyproject_npu.toml). Whisper runs on a single Ascend NPU in FP16. Select a device and start the service:
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0
+export SGLANG_OMNI_PLATFORM_SPEC=sglang_omni.platforms.npu.NPUOmniPlatform
+sgl-omni serve --model-path openai/whisper-large-v3 --port 8000
+```
+
+Pipeline startup defaults to `mem_fraction_static=0.50` on NPU and `0.85` elsewhere. Set `stages.asr.engine.mem_fraction_static` in a pipeline YAML to override this budget; explicit values take precedence, including `0.85` on NPU. Direct Python calls to `create_sglang_whisper_asr_executor` bypass pipeline configuration and retain the original `mem_fraction_static: float = 0.85` default; pass `0.50` explicitly when needed.
+
+NPU decode graphs are disabled by default so Whisper can use the existing attention backend with ordinary decode. Prefill graph and compilation settings are preserved. Explicit graph overrides retain their precedence, but re-enabling NPU decode graphs is outside the validated scope. Ordinary decode can reduce throughput.
+
+The encoder uses NPU SDPA; the encoder CUDA Graph and optional dense-prefill optimizations described below apply to CUDA only.
+
 ## Server Configuration
 
-Whisper ASR runs a single ASR stage on one GPU.
+Whisper ASR runs a single ASR stage on one GPU/Ascend NPU.
 
 ```bash
 sgl-omni serve \
   --model-path openai/whisper-large-v3 \
   --port 8000
 ```
+
+For Intel XPU installation and launch, see the [Whisper XPU recipe](../other_platforms/installation_xpu.md#whisper-asr-speech-to-text-single-xpu).
 
 ## Encoder CUDA Graph
 
@@ -29,12 +47,62 @@ config_cls: WhisperASRPipelineConfig
 name: whisper
 model_path: openai/whisper-large-v3-turbo
 
-runtime_overrides:
+stages:
   asr:
-    enable_encoder_cuda_graph: false
+    factory:
+      enable_encoder_cuda_graph: false
 ```
 
 The graph is captured after SGLang's generation graphs. With pre-LM off, raise `max_prefill_tokens` before configuring larger LM-side buckets (12/16). Each request uses the smallest captured bucket that fits its batch. Requests larger than every captured bucket, with a different feature shape, or without a successful capture run eagerly. Startup and first-replay logs identify the captured and executed buckets.
+
+## Breakable Prefill CUDA Graph
+
+The decoder body uses SGLang's breakable prefill CUDA Graph backend by default.
+Whisper encoder states and cross-attention K/V are prepared outside the captured
+decoder body. The default capture ladder stops at the largest aggregate decoder
+token count atomic admission can form. The cap considers every reachable request
+count because a batch of more, shorter prompts can contain more decoder tokens
+than a batch sized from the longest possible request. With the default 6,144
+budget, 1,500 encoder placeholders, and at most 232 decoder tokens per request,
+the cap is 696. Startup logs report the capture cost and confirm the active
+buckets with `prefill CUDA graphs attested`.
+
+The current benchmark results were collected with
+`cuda_graph_max_bs_prefill=256`. To reproduce that capture profile and limit
+startup time and GPU memory, set the prefill graph cap explicitly:
+
+```yaml
+stages:
+  asr:
+    engine:
+      cuda_graph_max_bs_prefill: 256
+```
+
+Whisper runs three independently configured graph planes, each bucketed on its
+own axis; cross-attention K/V is written once per request between the first
+two and only read afterwards:
+
+| plane | bucket axis | config |
+|---|---|---|
+| encoder forward | batch size | `enable_encoder_cuda_graph`, encoder graph buckets |
+| decoder prefill body | aggregate prefill tokens | `cuda_graph_backend_prefill`, `cuda_graph_bs_prefill` |
+| decoder decode | batch size | `cuda_graph_bs`, `cuda_graph_max_bs` |
+
+Disabling one plane leaves the other two active.
+
+To disable only the prefill graph while keeping decode and encoder CUDA Graphs
+enabled, override the ASR stage:
+
+```yaml
+config_cls: WhisperASRPipelineConfig
+name: whisper
+model_path: openai/whisper-large-v3
+
+stages:
+  asr:
+    engine:
+      cuda_graph_backend_prefill: disabled
+```
 
 ## Prefill Coalescing
 
@@ -45,22 +113,62 @@ Whisper builds requests with eight worker threads by default, matching other pre
 Use `prefill_coalesce_requests` and `prefill_coalesce_wait_ms` to tune the gate. Set `prefill_coalesce_requests: 0` to disable only coalescing, or also set `request_build_max_workers: 1` to restore the pre-optimization request-build path:
 
 ```yaml
-runtime_overrides:
+stages:
   asr:
-    request_build_max_workers: 1
-    prefill_coalesce_requests: 0
+    factory:
+      request_build_max_workers: 1
+      prefill_coalesce_requests: 0
 ```
 
 ## Async Decode
 
-Whisper enables the shared one-step-lookahead decode path at batch size 2 and above. It overlaps the current decode step's GPU work with the previous step's host-side result processing, while batch size 1 remains on the synchronous path. The default running-request limit is 32. Use the shared decode-mode option to compare against synchronous decode or diagnose a request lifecycle issue:
+Whisper enables the shared one-step-lookahead decode path at every batch size, including a single request. It overlaps the current decode step's GPU work with the previous step's host-side result processing. The default running-request limit is 64. Disable async decode on the stage to compare against synchronous decode or diagnose a request lifecycle issue:
 
 ```bash
 sgl-omni serve \
   --model-path openai/whisper-large-v3 \
-  --decode-mode sync \
+  --asr.factory.enable_async_decode false \
   --port 8000
 ```
+
+## Speculative Decoding
+
+Whisper large-v3 can draft with [wilsonzheng0327/Whisper-large-v3-distil-draft](https://huggingface.co/wilsonzheng0327/Whisper-large-v3-distil-draft), distil-large-v3 fine-tuned on large-v3's own transcripts in English, Chinese, Japanese and Cantonese. The draft shares the target's encoder, so it reads the target's encoder states through its own two-layer decoder. Each round it proposes `speculative_num_steps` tokens (7 by default) and the target checks them in one forward:
+
+```bash
+sgl-omni serve \
+  --config examples/configs/whisper_large_v3_speculative.yaml \
+  --port 8000
+```
+
+A request with a positive `temperature` samples under the draft: each draft token is accepted with probability min(1, p/q), the target's probability over the draft's, and the first rejected one is redrawn from the remainder, so the transcript follows the same distribution as without the draft. On the 1,000 English clips below at temperature 0.7, WER was 4.21% to 4.35% across three runs with the draft and 4.28% to 4.44% without it, the draft accepted 6.2 tokens per round, and throughput rose 13% at concurrency 1 and 12% at 8. Segment timestamps (`srt`, `vtt`) apply Whisper's timestamp rules to every draft and verify token, and 299 of 300 `srt` files matched the server without the draft byte for byte. The draft was trained without timestamps and accepts about 4.7 tokens per round on them, so `srt` is 14% slower than without the draft at concurrency 1 and 4% faster at 8. It runs synchronously, so async decode is off. Like standard Whisper serving, speculative decoding leaves `torch.compile` disabled by default; when `stages.asr.engine.enable_torch_compile: true` was enabled previously, first startup compiled the verify graphs for every decode batch size (about 14 minutes on an H200 cold, or 6 minutes with a warm compile cache).
+
+The config also sets `pre_lm_max_batch_size: 2`. A draft scheduler pass is longer, so requests reach the encoder in bigger groups, and every clip in a group waits for the whole group. On one H100 with fresh SeedTTS Chinese clips at concurrency 16, over two runs each, the mean first streamed text was 142 to 146 ms with the default 8 and 124 ms with 2 (83 ms without a draft), and throughput rose from 67–69 to 72–73 req/s. On one H200 with the fresh English audio of the table below, over two runs each, draft throughput rose from 71–72 to 82–83 req/s at concurrency 32 and from 76–78 to 91–92 at 64 with 2, and p95 latency fell about 11%.
+
+Send the form field `return_spec_tokens_details=true` to get `sglext.spec_tokens_details` (`spec_accept_length`, `spec_accept_rate`, the draft counts and the per-verify histogram) on `json` and `verbose_json` responses and on the streamed `transcript.text.done` event. Audio long enough to be transcribed in chunks returns its chunks' counts summed, with `spec_accept_length` as the upload's output tokens per verify.
+
+On one H200 with the default 64 running requests, `pre_lm_max_batch_size` 8, and `stages.asr.engine.enable_torch_compile: true`, 1,000 English clips of 1 to 16 s (pipecat-ai/stt-benchmark-data), one warmup and one measured pass per concurrency, against the same server without a draft. Fresh audio misses the encoder cache on every request; repeated audio is the warmup's clips again, so every request reuses its cached encoder output:
+
+| Audio | Concurrency | No draft req/s | Draft req/s | Throughput gain | No draft p95 latency (s) | Draft p95 latency (s) |
+|---|---:|---:|---:|---:|---:|---:|
+| Fresh | 1 | 8.76 | 11.14 | 27% | 0.151 | 0.125 |
+| | 8 | 35.66 | 40.21 | 13% | 0.322 | 0.299 |
+| | 32 | 64.25 | 69.41 | 8% | 0.720 | 0.664 |
+| | 64 | 73.19 | 77.19 | 6% | 1.331 | 1.214 |
+| Repeated | 1 | 10.51 | 13.79 | 31% | 0.132 | 0.106 |
+| | 8 | 43.90 | 53.34 | 22% | 0.270 | 0.234 |
+| | 32 | 84.75 | 117.03 | 38% | 0.556 | 0.424 |
+| | 64 | 114.63 | 139.59 | 22% | 0.843 | 0.712 |
+
+Corpus WER was 0.0365 in every run and no request failed. The draft accepted 7.0 tokens per round. 994 to 996 of the 1,000 transcripts matched the no-draft run, which matched itself on 995 to 1,000 across the two audio conditions. Fresh audio gains less because the encoder, which the draft does not shorten, is a larger share of each request. The draft's other languages and long audio, repeated audio, measured on SGLang 0.5.22:
+
+| Set | Concurrency | No draft req/s | Draft req/s | Throughput gain | Error rate, no draft / draft |
+|---|---:|---:|---:|---:|---:|
+| FLEURS ja test, 300 clips | 1 / 8 / 32 | 6.35 / 31.68 / 62.34 | 9.13 / 38.52 / 83.87 | 44% / 22% / 35% | CER 0.0496 / 0.0495 |
+| FLEURS yue test, 300 clips | 1 / 8 / 32 | 6.86 / 32.55 / 63.34 | 8.44 / 36.31 / 78.36 | 23% / 12% / 24% | CER 0.1074 / 0.1069 |
+| LongLibriHeavy 60 s, 200 clips | 1 / 4 | 3.35 / 9.53 | 4.54 / 12.63 | 36% / 33% | WER 0.1021 / 0.1022 |
+
+Chinese transcripts are shorter, so the gain is smaller: on 500 SeedTTS ZH clips with 16 running requests, 14% to 18% at concurrency 1 and none at 16. The draft was trained on transcription in these four languages only and has not been measured on translation or on other languages.
 
 ## Transcribe Audio
 
@@ -118,45 +226,164 @@ for response formats and other ASR models.
 | `model` | string | server default | Model identifier |
 | `language` | string | unset | Optional source-language hint; on translations this is a SGLang-Omni extension |
 | `prompt` | string | unset | Optional text used as Whisper prev-context conditioning |
-| `response_format` | string | `json` | `json`, `verbose_json`, or raw `text`; translation `srt`/`vtt` require segment timestamps and return HTTP 400 |
-| `temperature` | float | `0.0` | Sampling temperature; defaults to greedy decoding |
+| `response_format` | string | `json` | `json`, `verbose_json`, raw `text`, `srt`, or `vtt` |
+| `temperature` | float | `0.0` | Sampling temperature; defaults to greedy decoding. A negative value returns HTTP 422 |
+| `repetition_penalty` | float | `1.0` | Above 1, makes tokens already in the transcript less likely; above 0, at most 2 |
+| `beam_width` | int | `1` | Beam search width, 1 to 16; above 1 the response carries the N-best (see [Beam Search](#beam-search)) |
+| `beam_search_diversity_rate` | float | `0.0` | Ranking-only diversity bonus for beam search |
+| `beam_search_length_penalty` | float | `1.0` | Beam search length penalty, from -10 to 10; `0` ranks hypotheses by their raw log-probability |
+| `beam_search_early_stopping` | string | `false` | When beam search stops: `false`, `true` or `never` |
+| `return_no_speech_prob` | bool | `false` | Return `sglext.no_speech_prob` (see [No-Speech and Language Probabilities](#no-speech-and-language-probabilities)) |
+| `return_language_probability` | bool | `false` | Return `sglext.language_probability` (see [No-Speech and Language Probabilities](#no-speech-and-language-probabilities)) |
 
 The serving route selects the internal `task` from the endpoint (`transcribe`
 or `translate`); it is not a public form field. The route uses the ASR stage
 default unless the pipeline is configured another way. For smoke tests, keep
 the request minimal and use `response_format=json`.
 
+For both transcription and translation, `srt` and `vtt` request Whisper's
+model-derived segment timestamps. Non-streaming subtitle requests are
+supported; `stream=true` with either subtitle format returns HTTP 400.
+
+## Beam Search
+
+Set `beam_width` above 1 to decode with beam search. The response keeps the best hypothesis in `text` and returns all `beam_width` hypotheses, best first, in `sglext.n_best`, a SGLang-Omni extension:
+
+```bash
+curl -X POST http://localhost:8000/v1/audio/transcriptions \
+  -F model=openai/whisper-large-v3 \
+  -F file=@tests/data/query_to_cars.wav \
+  -F beam_width=5 \
+  -F response_format=json
+```
+
+```json
+{
+  "text": "...",
+  "sglext": {
+    "n_best": [
+      {
+        "text": "...",
+        "cum_logprob": -0.14,
+        "score": -0.07,
+        "finish_reason": "stop",
+        "token_ids": [286, 50257],
+        "token_logprobs": [-0.12, -0.02]
+      }
+    ]
+  }
+}
+```
+
+`token_ids` and `token_logprobs` list the generated decoder tokens after the prompt (including the ending stop token when `finish_reason` is `stop`) and each token's unrenormalized log-probability without the diversity bonus (with `repetition_penalty` other than 1, `token_logprobs` and `cum_logprob` are the penalized values, matching Hugging Face's beam scores); `cum_logprob` equals their sum up to float32 rounding, and `score` is `cum_logprob` divided by the number of generated tokens, which orders the list. Selection and stopping follow Hugging Face `generate` with `num_beams`, `length_penalty=1.0` and `early_stopping=False`, and every beam gets Whisper's suppress, begin-suppress and timestamp rules before selection. `beam_search_diversity_rate` adds `rate * parent_beam_index` to each candidate's ranking, where `parent_beam_index` is the previous-step rank (from 0) of the beam the candidate extends, as TensorRT-LLM's beam search kernel does; the returned log-probabilities exclude the diversity bonus. Set `beam_search_diversity_mode=rank` to add `rate * (rank_within_parent % beam_width)` instead, the rule #4331 first specified; which of the two transcribes better at a given rate depends on the model.
+
+Greedy and beam requests share one server and one decode step, and beam requests take the async-decode lookahead as greedy requests do. A beam step selects its candidates on the device when it launches and commits them after it resolves, so a group runs one more step after the step that finishes it, and that step is discarded. A decode step whose batch also holds a timestamped greedy request runs without the lookahead, as it does without beams.
+
+`beam_search_length_penalty` and `beam_search_early_stopping` replace the two Hugging Face defaults above and behave like `generate`'s `length_penalty` and `early_stopping`. `score` becomes `cum_logprob` divided by the number of generated tokens raised to the length penalty, so `0` ranks by the raw log-probability. `false` stops once the best running beam, scored at its current length, cannot beat the worst finished hypothesis; `true` stops as soon as `beam_width` hypotheses are finished; `never` scores the running beam at `max_new_tokens` instead when the length penalty is positive. TensorRT-LLM's defaults, `length_penalty=0` and `early_stopping=1`, are `beam_search_length_penalty=0` and `beam_search_early_stopping=true` here.
+
+`repetition_penalty` reaches beam requests the way TensorRT-LLM's beam search and Hugging Face `generate` apply it: after the log-softmax, the log-probability of a token already in a beam's sequence, decoder prompt included, is multiplied by the penalty, and the other tokens' log-probabilities are left as they are. Greedy requests use SGLang's penalty, which scales the logits before the softmax and counts generated tokens only.
+
+Beam search returns final transcripts only. These requests return HTTP 400 with `beam_width` above 1: `stream=true`, `temperature` above 0, audio long enough to be split into chunks, `/v1/audio/translations`, and servers running speculative decoding. A `beam_width` above 16 also returns 400. `json` and `verbose_json` carry `sglext.n_best`; `srt`, `vtt` and `text` are plain text and return the best hypothesis only.
+
+## No-Speech and Language Probabilities
+
+Set `return_no_speech_prob=true` and `return_language_probability=true` to get `sglext.no_speech_prob` and `sglext.language_probability`, SGLang-Omni extensions, on greedy and beam requests:
+
+```bash
+curl -X POST http://localhost:8000/v1/audio/transcriptions \
+  -F model=openai/whisper-large-v3 \
+  -F file=@tests/data/query_to_cars.wav \
+  -F beam_width=5 \
+  -F return_no_speech_prob=true \
+  -F return_language_probability=true \
+  -F response_format=json
+```
+
+```json
+{
+  "text": "...",
+  "sglext": {
+    "n_best": [...],
+    "no_speech_prob": 0.0021,
+    "language_probability": 0.9873
+  }
+}
+```
+
+Both come from the decoder's distribution at `<|startoftranscript|>`, computed from the raw logits during prefill, as openai-whisper computes them. `no_speech_prob` is the probability of the no-speech token over the whole vocabulary. `language_probability` is the probability of the request's language over the language tokens alone: the `language` the request names; when unset, English on `/v1/audio/transcriptions` and the detected language on `/v1/audio/translations`; or the detected language on a language-detection request. A request has one value of each, so all hypotheses in `sglext.n_best` share them. A `prompt` sits before `<|startoftranscript|>` and so changes both.
+
+`json` and `verbose_json` carry them on both `/v1/audio/transcriptions` and `/v1/audio/translations`. Either field returns HTTP 400 with `stream=true` and with audio long enough to be split into chunks, because each chunk has its own values.
+
 ## Long Audio
 
 Whisper reads at most 30 seconds of audio in one request: the feature extractor works on a fixed 30-second mel window and drops everything past it.
 In SGLang-Omni, we transcribe longer uploads in chunks by splitting the audio at the quietest point near each 30-second boundary,
-running each chunk as its own engine request, and joining the transcripts back in order. The behavior follows these values, which Whisper
-declares in code (`WhisperASRPipelineConfig.audio_chunking`). They are fixed model defaults in this release:
+running each chunk as its own engine request, and joining the transcripts back in order. By default, chunks decode independently and the caller's
+`prompt` is sent to each chunk. Setting `condition_on_previous_text` to `true` makes chunks decode sequentially: the caller prompt conditions the
+first chunk, then each chunk uses the immediately preceding chunk's decoded text as its prompt. If an enabled chunk contains a sustained repeated
+character cycle, it is retried once without previous context; the first result is discarded, and the retry result conditions the next chunk.
+The detector checks periods of 8–128 normalized letter, number, or combining-mark characters repeated at least three times. It does not
+depend on whitespace-delimited words, so it also covers languages without reliable word boundaries. A single Latin-script word repeated three
+times is excluded to preserve literal repetition. The three-copy threshold caught the observed pathological loops while producing zero retries
+on the submitted TED-LIUM evaluation; it remains a conservative recovery heuristic rather than a transcription guarantee.
 
-| Name | Value | Meaning                                                                                                                                                                     |
-|---|---|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `max_audio_clip_s` | `30` | Longest clip we send to the engine in one request, and therefore the chunk length. Unlike Qwen3-ASR this is not a scheduling choice: 30s is the hard edge of the model's mel window. |
-| `max_native_clip_s` | `30` | Same as the chunk length. Streaming cannot chunk, so `stream=true` takes audio up to 30s and gets HTTP 400 above that.                                                      |
-| `max_total_audio_s` | `3600` | Upper limit on the whole upload; you get HTTP 400 above it. This is a memory guard: we keep the decoded waveform in memory while its chunks run.                            |
-| `max_concurrent_chunks` | `8` | How many chunks of one request run in the engine at once. A per-request cap so one long upload can't crowd out everyone else's requests.                                    |
-| `min_tail_s` | `1` | Shortest final chunk worth transcribing; if the tail would be shorter, we move the previous cut earlier to absorb it, which keeps Whisper from hallucinating on very short clips.      |
+This opt-in is not identical to OpenAI Whisper's `condition_on_previous_text=True`: OpenAI Whisper carries decoded token history across internal
+windows and can reset that history during fallback, while SGLang-Omni currently passes the previous server chunk's decoded text. The current
+TED-LIUM evaluation did not show an accuracy or throughput advantage from enabling this implementation, so it remains disabled by default.
+Changing the default or implementing token-level parity should be evaluated in a separate PR.
+
+The behavior follows two kinds of values.
+
+The scheduling policy is yours to tune, with dotted flags or the matching
+YAML keys:
+
+| Name | Default | Meaning |
+|---|---|---|
+| `--audio_chunking.max_audio_clip_s` | `30` | Longest clip we send to the engine in one request, and therefore the chunk length. Unlike Qwen3-ASR you can only lower it: 30s is the hard edge of the model's mel window. |
+| `--audio_chunking.max_concurrent_chunks` | `8` | Per-request concurrency cap used while chunks are independent. When previous-text conditioning is enabled, one request's Whisper chunks decode in order while chunks from different requests can still batch together. |
+| `--audio_chunking.max_total_audio_s` | `3600` | Upper limit on one upload; you get HTTP 400 above it. It bounds a single decoded waveform, not the total across uploads; that is the next knob's job. |
+| `--audio_chunking.max_concurrent_long_audio_requests` | `max_running_requests // (2 × max_concurrent_chunks)`, at least 1; `4` with the stock defaults | How many long uploads the server admits at once. A long upload past the cap gets HTTP 503 instead of queueing; short uploads are never gated. The slot is taken before the upload is decoded and returned when its chunks are done. |
+
+The last knob is the aggregate guard: decoded waveforms held at once are at
+most `max_concurrent_long_audio_requests × max_total_audio_s × 16000 × 4`
+bytes (decoding itself has transient peaks above that), and long audio holds
+at most
+`max_concurrent_long_audio_requests × max_concurrent_chunks` engine slots at
+once. The default keeps that product at half of
+`--asr.engine.max_running_requests`; an explicit value whose product reaches
+`max_running_requests` logs a warning at startup, since short requests would
+then queue behind long audio whenever it is saturated.
+
+The model properties are ClassVars on `WhisperASRPipelineConfig`; no
+configuration path reaches them:
+
+| Name | Value | Meaning |
+|---|---|---|
+| `allow_audio_chunking` | `true` | Whisper transcribes an isolated chunk correctly, so chunking is on. |
+| `max_native_clip_s` | `30` | The mel-window edge. Streaming cannot chunk, so `stream=true` takes audio up to 30s and gets HTTP 400 above that. |
+| `min_tail_s` | `1` | Shortest final chunk worth transcribing; if the tail would be shorter, we move the previous cut earlier to absorb it, which keeps Whisper from hallucinating on very short clips. |
+| `condition_on_previous_text` | `false` | Whether Whisper serializes chunks and conditions each chunk on the preceding decoded text. Disabled chunks remain independent and can use the per-request concurrency cap. |
 
 ## Benchmarking
 
 Use the shared SeedTTS benchmark for end-to-end concurrency, WER, latency, and throughput:
 
 ```bash
-python -m benchmarks.eval.benchmark_asr_seedtts \
-  --port 8000 --model-path openai/whisper-base \
-  --max-samples 128 --concurrencies 1,2,4,8,16,32 \
-  --repeats 5 --warmup --output whisper_concurrency.json
+python -m benchmarks run asr/seedtts-en \
+  --base-url http://127.0.0.1:8000 --model openai/whisper-base \
+  --max-samples 128 --concurrency 1,2,4,8,16,32 \
+  --repeats 5 --cache warm --output-dir whisper_concurrency
 ```
 
 To reproduce the async-decode comparison below, resolve the pinned checkpoint and start each mode separately on the same GPU:
 
 ```bash
 MODEL_REVISION=06f233fe06e710322aca913c1bc4249a0d71fce1
-MODEL_PATH=$(hf download openai/whisper-large-v3 --revision "$MODEL_REVISION")
+MODEL_PATH="$(
+  hf download openai/whisper-large-v3 \
+    --revision "$MODEL_REVISION" \
+    --quiet
+)"
 
 CUDA_VISIBLE_DEVICES=0 sgl-omni serve \
   --model-path "$MODEL_PATH" \
@@ -167,29 +394,29 @@ CUDA_VISIBLE_DEVICES=0 sgl-omni serve \
 CUDA_VISIBLE_DEVICES=0 sgl-omni serve \
   --model-path "$MODEL_PATH" \
   --mem-fraction-static 0.30 \
-  --decode-mode sync \
+  --asr.factory.enable_async_decode false \
   --port 8000
 ```
 
-Run the same client command once per mode, changing only the output filename:
+Run the same client command once per mode, changing only the output directory:
 
 ```bash
-python -m benchmarks.eval.benchmark_asr_seedtts \
-  --port 8000 \
-  --model-path openai/whisper-large-v3 \
+python -m benchmarks run asr/seedtts-en \
+  --base-url http://127.0.0.1:8000 \
+  --model openai/whisper-large-v3 \
   --model-revision 06f233fe06e710322aca913c1bc4249a0d71fce1 \
-  --dataset-revision 27f4c1adee83b5b29b7c4b375f6b976324bda308 \
+  --revision 27f4c1adee83b5b29b7c4b375f6b976324bda308 \
   --max-samples 128 \
-  --concurrencies 1,2,4,8,16,32 \
+  --concurrency 1,2,4,8,16,32,64 \
   --repeats 3 \
-  --warmup \
-  --dtype float16 \
-  --cuda-graph \
-  --torch-compile \
-  --max-running-requests 32 \
-  --mem-fraction-static 0.30 \
+  --cache warm \
+  --server-info dtype=float16 \
+  --server-info cuda_graph=true \
+  --server-info torch_compile=false \
+  --server-info max_running_requests=64 \
+  --server-info mem_fraction_static=0.30 \
   --fingerprint \
-  --output whisper_async.json
+  --output-dir whisper_async
 ```
 
 ## Benchmark Results
@@ -216,7 +443,7 @@ The following W-PR2 results were measured separately on the same H200 and 20-sam
 
 All 1,200 measured requests completed successfully. Corpus WER remained 0.0415 in all three modes and at every concurrency. Logs from the optimized run showed `Replaying Whisper encoder CUDA graph batch=2 request_batch=2` and prefill batches with two sequences and 3,008 new tokens.
 
-The async-decode comparison used the 128-sample SeedTTS EN subset on the same H200 with `openai/whisper-large-v3` in FP16, one discarded warmup, and three measured repeats per concurrency. The baseline disabled async decode; all other serving settings, including the 6,144-token prefill budget, were identical.
+The async-decode comparison used the 128-sample SeedTTS EN subset on the same H200 with `openai/whisper-large-v3` in FP16 (collected with `torch.compile` enabled), one discarded warmup, and three measured repeats per concurrency. The baseline disabled async decode; all other serving settings, including the 6,144-token prefill budget, were identical.
 
 | Concurrency | Sync req/s | Async req/s | Throughput change | Sync P95 (s) | Async P95 (s) | P95 change | Corpus WER |
 |---:|---:|---:|---:|---:|---:|---:|---:|
@@ -239,15 +466,22 @@ All 4,608 measured requests across both modes completed successfully, and all 2,
   Graph. Validate the selected buckets before production use.
 - Audio encoding runs before LM admission by default
   (`pre_lm_max_batch_size=8`, `request_build_max_workers=8`). Set
-  `enable_pre_lm_encoder: false` under `runtime_overrides.asr` to run the
+  `enable_pre_lm_encoder: false` under `stages.asr.factory` to run the
   encoder inside prefill again.
+- The pre-LM encoder cache (`pre_lm_cache_max_entries=1024`) keeps its
+  entries in page-locked (pinned) host memory so device-to-host and
+  host-to-device copies run asynchronously on the DMA path instead of
+  blocking a worker thread through a pageable bounce buffer. The whole
+  budget (`entries × 3.84 MB` for large-v3, `≈3.9 GB`) is locked at start-up
+  and cannot be swapped; size container memory limits accordingly, or set
+  `pre_lm_cache_pin_host_memory: false` to fall back to pageable memory.
 - Prefill budget defaults to 6,144 tokens (`⌊6144/1500⌋=4`) under atomic
   admission (`chunked_prefill_size=0`). This caps LM-side prefill batching
   independently of the pre-LM encoder batch limit.
 - Chunked prefill stays disabled because the Whisper encoder prefix must be
   admitted atomically. Requests that exceed the current prefill budget wait
   for the next batch instead of splitting the encoder prefix.
-- First startup can take several minutes.
+- First startup captures CUDA graphs; enabling `stages.asr.engine.enable_torch_compile` can add several minutes to first startup.
 - The endpoint accepts one uploaded file per request.
 - Audio is resampled to 16 kHz before transcription.
 - `prompt` conditions decoding via Whisper prev-context tokens. Only the last

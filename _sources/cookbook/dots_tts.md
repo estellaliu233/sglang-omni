@@ -21,19 +21,25 @@ dots.tts is a continuous-latent model, not a codec model. The backbone emits no 
 | [`dots-studio/dots.tts-soar`](https://huggingface.co/dots-studio/dots.tts-soar) | Flow matching. Single request at a time (`max_running_requests=1`) with CFG, `num_steps=10`. `examples/configs/dots_tts_soar.yaml` |
 | [`dots-studio/dots.tts-base`](https://huggingface.co/dots-studio/dots.tts-base) | Flow matching, same as SOAR. Serve it with `examples/configs/dots_tts_soar.yaml` and `--model-path dots-studio/dots.tts-base` |
 
+For Intel GPUs, follow the [dots.tts XPU recipe](../other_platforms/installation_xpu.md#dotstts-text-to-speech-single-xpu).
+
 ## Prerequisites
 
 Install `sglang-omni` by following [Installation](../get_started/installation.md), then download and launch the server:
 
 ```bash
-hf download dots-studio/dots.tts-mf
+hf download dots-studio/dots.tts-mf --revision c28105adc8228143392b4e346994ff613ee48a06
 
 sgl-omni serve \
-  --model-path dots-studio/dots.tts-mf \
   --config examples/configs/dots_tts.yaml \
   --allowed-local-media-path docs/_static/audio \
   --port 8000
 ```
+
+`examples/configs/dots_tts.yaml` pins the checkpoint to the snapshot it was
+validated against, so the launch above takes `model_path` from the config.
+`--model-path` overrides that pin, pass it only to serve a different checkpoint
+or revision.
 
 To serve SOAR instead, swap both the checkpoint and the config:
 
@@ -64,7 +70,7 @@ patch_capacity = max_generate_length + 1
 dit_cache_tokens = patch_capacity × (hidden_patch_size + latent_patch_size)   # MF: ×5
 ```
 
-Pool bytes scale roughly as `max_running_requests × patch_capacity` and include DiT KV (per NFE), semantic-encoder KV, scratch K/V, masks, window, and AdaLN mods. Startup logs the estimated breakdown and free CUDA memory, then refuses to allocate when free VRAM is below the estimate plus a 15% headroom for graphs and workspace.
+Pool bytes scale roughly as `max_running_requests × patch_capacity` and include DiT KV (per NFE), semantic-encoder KV, scratch K/V, masks, window, and AdaLN mods. On CUDA and XPU, startup logs the estimated breakdown and free memory, then refuses to allocate when free VRAM is below the estimate plus a 15% headroom for graphs and workspace.
 
 `mem_fraction_static` (default `0.20` in `examples/configs/dots_tts.yaml`) only budgets the **SGLang backbone** KV cache. Acoustic-tail pools are separate and are **not** covered by that fraction.
 
@@ -77,6 +83,38 @@ Pool bytes scale roughly as `max_running_requests × patch_capacity` and include
 On a full GPU the default `16 × 500` layout is intended. On tighter cards, lower `max_running_requests` and/or `max_generate_length` explicitly rather than hoping for automatic downsizing. A live request that needs a free slot when all are busy fails with `dots.tts acoustic tail admission failed: ran out of slots` — lower client concurrency or raise `max_running_requests` (if memory allows).
 
 Incremental / bucketed tail-KV allocation is not implemented yet; capacity is still the eager full-length pool.
+
+## Ascend NPU
+
+Use `examples/configs/dots_tts_npu.yaml` with the pinned MeanFlow checkpoint and dots_tts 0.2.1. Follow the [NPU installation guide](../other_platforms/installation_npu.md) for runtime requirements. SOAR and base checkpoints have not been validated on NPU.
+
+### Install model dependencies
+
+Set up the Ascend runtime first, then install the model dependency in the same Python environment you will use to run the server. The command pins Torch and Torchaudio to their installed versions while allowing pip to resolve the remaining dependencies.
+
+If a Pynini wheel is unavailable for your platform, install the OpenFst development libraries and a C++ toolchain before running pip.
+
+```bash
+python -m pip install "dots.tts==0.2.1" -c <(
+  python -c 'from importlib.metadata import version; print("torch==" + version("torch")); print("torchaudio==" + version("torchaudio"))'
+)
+```
+
+### Start the server
+
+After the installation succeeds, select the visible NPU and start the service.
+
+```bash
+export ASCEND_RT_VISIBLE_DEVICES=0
+sgl-omni serve \
+  --config examples/configs/dots_tts_npu.yaml \
+  --allowed-local-media-path docs/_static/audio \
+  --port 8000
+```
+
+The NPU config uses 16 request slots, four solver steps, and a maximum of 500 generated patches. It sets `npu_decoder_precision: float16` for the AudioVAE decoder; set it to `float32` to use FP32 instead.
+
+The reference worker sets `npu_conv_allow_hf32: false` for NPU convolution HF32. This setting is process-wide; keep the reference worker separate from the vocoder when changing it.
 
 ## Synthesizing Speech
 
